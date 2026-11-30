@@ -227,7 +227,10 @@ def test_ring_board_thermal_array():
     _, before = _route_planes(board, ['--same-net-pad-clearance', '0.1'], old_rule=True)
     log_after, after = _route_planes(board, ['--same-net-pad-clearance', '0.1'], old_rule=False)
     v0, v1 = _vias_in_ep(before, d), _vias_in_ep(after, d)
-    check("flag, before: no via in the exposed pad", len(v0) == 0, f"{len(v0)} via(s)")
+    # Upstream #2063 (a4a75db3) opens the plane step's via map for the array
+    # itself, so the pre-change rule lays it too now.
+    check("flag, before: upstream #2063 lays the array too (4 vias)", len(v0) == 4,
+          f"{len(v0)} via(s)")
     check("flag, after: the #487 array is laid (4 vias)",
           len(v1) == 4 and 'did not fit' not in log_after, f"{len(v1)} via(s)")
 
