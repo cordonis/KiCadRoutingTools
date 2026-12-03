@@ -58,7 +58,6 @@ from check_drc import point_to_pad_distance as _pt_pad_d
 from check_drc import segment_pad_gap as _seg_pad_d
 from geometry_utils import segment_to_segment_distance
 from list_nets import fab_floors, fab_floor_ladder, fab_floor_min, warn_fab_escalation
-from routing_defaults import HOLE_TO_HOLE_CLEARANCE
 
 #: Every via this engine drills is a THROUGH via: the writer gives it no type
 #: word, so KiCad loads it as one whatever its `(layers ...)` pair says. The
@@ -490,8 +489,9 @@ class _Occ:
         disk -- mirrors the main obstacle map's polygon rasteriser so a
         meander-antenna / comb pad stops phantom-blocking escapes far from any
         real copper (#232 class, BGA side)."""
-        from check_drc import _point_in_poly
-        from geometry_utils import point_to_segment_distance
+        import numpy as np
+        from routing_utils import _kernels
+        poly_keepout_cells = _kernels().poly_keepout_cells
         pts = [pt for poly in polys for pt in poly]
         if not pts:
             return
@@ -500,41 +500,25 @@ class _Occ:
         ia, ja = self.cell(min(xs) - r, min(ys) - r)
         ib, jb = self.cell(max(xs) + r, max(ys) + r)
         thr = r + 1e-9
-        # #561: threshold DECISION, not exact distance -- early-exit on the
-        # first edge within thr, with a per-edge bbox reject (identical
-        # accept/reject outcome to _point_to_polys_distance(...) <= thr;
-        # profiled 55 of 65 s at 72M exact distance calls).
-        edges = []
+        # #561: threshold DECISION, not exact distance -- per polygon, the
+        # inside test, then each edge's bbox reject and point-to-segment
+        # distance <= thr (identical accept/reject outcome to
+        # _point_to_polys_distance(...) <= thr). The cell loop runs in Rust
+        # (grid_router.poly_keepout_cells) with the same float expressions
+        # in the same order as _point_in_poly / point_to_segment_distance.
+        offs = [0]
         for poly in polys:
-            n = len(poly)
-            e = []
-            for i in range(n):
-                x1, y1 = poly[i]
-                x2, y2 = poly[(i + 1) % n]
-                e.append((min(x1, x2) - thr, max(x1, x2) + thr,
-                          min(y1, y2) - thr, max(y1, y2) + thr,
-                          x1, y1, x2, y2))
-            edges.append((poly, e))
-
-        def _within(x, y):
-            for poly, e in edges:
-                if _point_in_poly(x, y, poly):
-                    return True
-                for (bx0, bx1e, by0, by1e, x1, y1, x2, y2) in e:
-                    if x < bx0 or x > bx1e or y < by0 or y > by1e:
-                        continue
-                    if point_to_segment_distance(x, y, x1, y1, x2, y2) <= thr:
-                        return True
-            return False
-        for a in range(max(0, ia), min(self.nx, ib + 1)):
-            for b in range(max(0, ja), min(self.ny, jb + 1)):
-                x, y = self.xy(a, b)
-                if _within(x, y):
-                    if li is None:
-                        for k in range(self.nl):
-                            self.grid[k][a * self.ny + b] = 1
-                    else:
-                        self.grid[li][a * self.ny + b] = 1
+            offs.append(offs[-1] + len(poly))
+        hits = poly_keepout_cells(
+            np.array([(p[0], p[1]) for p in pts], dtype=np.float64),
+            np.asarray(offs, dtype=np.int64), thr,
+            float(self.x0), float(self.y0), float(self.res),
+            max(0, ia), min(self.nx, ib + 1),
+            max(0, ja), min(self.ny, jb + 1), self.ny)
+        if not len(hits):
+            return
+        for k in (range(self.nl) if li is None else (li,)):
+            np.frombuffer(self.grid[k], dtype=np.uint8)[hits] = 1
 
     def blocked(self, li, ix, iy):
         return self.grid[li][ix * self.ny + iy]
@@ -1235,18 +1219,13 @@ def generate_underpad_escape(footprint: Footprint,
     # 0.10, so the fab floor is wrapped in explicitly. check_join.py:118-122 is
     # the same shape and was the correct model. qfn_fanout does this too; this
     # is its sibling engine and was the one still ignoring the board.
-    from list_nets import board_floor as _board_floor
-    _h2h_decl, _h2h_src = _board_floor(
-        getattr(pcb_data, 'source_path', "") or "", 'hole_to_hole',
-        hole_to_hole_clearance, HOLE_TO_HOLE_CLEARANCE)
-    _h2h_fab = fab_floor_min(_copper).get('hole_to_hole', 0.0)
-    _h2h = max(_h2h_decl, _h2h_fab)
-    if _h2h_src == 'board constraint' and _h2h_decl > HOLE_TO_HOLE_CLEARANCE:
-        print(f"  Hole-to-hole {_h2h:g}mm (from the board's own "
-              f"min_hole_to_hole)")
-    elif _h2h_src == 'board constraint' and _h2h_decl < _h2h_fab:
-        print(f"  Board min_hole_to_hole {_h2h_decl:g}mm is below the "
-              f"{_h2h_fab:g}mm fab hole-to-hole floor; using {_h2h:g}mm.")
+    # #2106: the one fan-out resolver, shared with manage_vias and qfn_fanout,
+    # recorded in bga_fanout.LAST_HOLE_TO_HOLE for the step's writeback.
+    from list_nets import resolve_fanout_hole_to_hole
+    import bga_fanout as _bf2106
+    _h2h, _h2h_decl, _h2h_src = resolve_fanout_hole_to_hole(
+        pcb_data, hole_to_hole_clearance, _copper,
+        said=_bf2106.LAST_HOLE_TO_HOLE)
 
     def via_for_pad(p):
         """Clamped (size, drill, keepout_radius) for a via dropped in pad p."""
