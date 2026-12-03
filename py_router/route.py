@@ -6899,6 +6899,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     if failed_single_ids or open_single_ids:
         print_failed_net_histories(state, failed_single_ids + open_single_ids,
                                    pcb_data)
+        if via_from_class and input_file:
+            # The run's via came from the Default net class; name the board's
+            # smaller predefined vias that were never tried.
+            from predefined_vias import smaller_via_hint
+            _hint = smaller_via_hint(input_file, config.via_size, config.via_drill)
+            if _hint:
+                print()
+                print(_hint)
 
     from target_swap import summarize_target_swaps  # cycle-safe swap list (#380)
     summary = {
