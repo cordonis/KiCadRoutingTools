@@ -771,6 +771,25 @@ class Via:
                         print("    " + ln.rstrip().replace("\n", " | "))
                     break
 
+#: How many times a pass has rewritten the LAYER of a board segment in place
+#: (the stub layer switch and its revert). single_ended_routing's foreign-copper
+#: cache keys on this count rather than re-reading every segment's layer per
+#: check (#803's digest hashed all of them: 6.5 ms a check on a 100k-segment
+#: board, ~5,400 checks a route step). Every in-place `seg.layer = ...` on a
+#: segment that is in a board's list calls note_segment_layer_edit();
+#: tests/test_segment_layer_edits_noted.py holds the sites to it.
+_SEGMENT_LAYER_EDITS = [0]
+
+
+def note_segment_layer_edit() -> None:
+    """Record an in-place layer rewrite of a board segment (see above)."""
+    _SEGMENT_LAYER_EDITS[0] += 1
+
+
+def segment_layer_edits() -> int:
+    return _SEGMENT_LAYER_EDITS[0]
+
+
 @dataclass
 class Segment:
     """Represents a track segment."""
@@ -10643,10 +10662,12 @@ def _item_uuid(item) -> str:
 #: rebuilt on first use.
 LIVE_COPPER_MEMOS = (
     '_protection_map_memo', '_locked_net_ids_memo',
-    '_foreign_seg_arr_cache', '_foreign_seg_arr_trust',
+    '_foreign_seg_arr_cache', '_foreign_seg_arr_trust', '_foreign_seg_arr_fixed',
+    '_foreign_seg_arr_pin',
     '_foreign_via_arr_cache', '_gopn_cache', '_net_graph_cache',
     '_pourable_anchor_cache', '_tap_spatial_index_cache', '_attach_pts_memo',
-    '_blockid_geom_memo', '_via_place_fail_memo', '_rescue_base_cache')
+    '_blockid_geom_memo', '_via_place_fail_memo', '_rescue_base_cache',
+    '_foreign_art_cols_cache')
 
 
 def _pcbnew_paste_setup(board, board_info, to_mm) -> None:
@@ -12041,6 +12062,17 @@ def _is_ball_grid(pads) -> bool:
     """
     if len(pads) < 16:
         return False
+    # A grid of PLATED THROUGH-HOLES is not a ball array: a board-to-board
+    # connector, a header block, a module's pin field, or an exposed pad's
+    # thermal-via field. Every pin is reachable on every layer, so it needs
+    # neither a BGA escape nor an exclusion zone walling the tracks out from
+    # between its pins -- the PLCC socket rule in detect_package_type. Measured
+    # over corpus sets 1-28: 19 footprints on 9 boards read as ball grids this
+    # way (24-pin automotive connectors at 3.4 mm, a BeagleBone module, an RPi
+    # Pico, Feather headers, power MOSFETs' thermal-via fields), and not one
+    # of them is a ball array.
+    if 2 * sum(1 for p in pads if pad_is_plated_through(p)) > len(pads):
+        return False
     size_counts = {}
     for p in pads:
         key = (round(p.size_x, 2), round(p.size_y, 2))
@@ -12093,7 +12125,14 @@ def detect_package_type(footprint: Footprint) -> str:
     # WLCSP/WLP (wafer-level chip-scale = micro-BGA), CGA (column grid). Without
     # this an LGA-12 etc. is too small for the geometric grid gate below and falls
     # through to OTHER, so its interior lands get routed over (issue #144).
-    if any(k in fp_name for k in ('BGA', 'FBGA', 'LFBGA', 'LGA', 'CSP', 'WLCSP', 'WLP', 'CGA')):
+    # Two names carry 'CSP' without being a ball array: an ICSP header
+    # (in-circuit serial programming, a 2x3 or 1x5 pin strip) and an LFCSP
+    # (lead-frame chip-scale package, a QFN by another name: perimeter pads
+    # and an exposed pad). Read as BGA they were walled behind exclusion zones.
+    if 'LFCSP' in fp_name:
+        return 'QFN'
+    _bga_name = fp_name.replace('ICSP', '')
+    if any(k in _bga_name for k in ('BGA', 'FBGA', 'LFBGA', 'LGA', 'CSP', 'WLCSP', 'WLP', 'CGA')):
         return 'BGA'
     if 'QFN' in fp_name or 'DFN' in fp_name or 'MLF' in fp_name:
         return 'QFN'

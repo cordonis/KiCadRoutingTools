@@ -101,6 +101,68 @@ def _pad_extent(pad):
 _STEPS = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
 
 
+_REL_DISK_SPANS = {}
+
+
+def _rel_disk_spans(fx, fy, thr, rc):
+    """_Occ._disk_spans of a centre at sub-cell offset (fx, fy) from cell
+    (0, 0), unclipped: columns and rows within rc of it, [(da, db0, db1)].
+
+    Span edges are re-tested with the ORIGINAL per-cell predicate (identical
+    expression and evaluation order), so membership is bit-identical; the
+    sqrt only seeds them."""
+    spans = []
+    for a in range(-rc, rc + 1):
+        adx2 = (a - fx) ** 2
+        rem = thr - adx2
+        if rem < 0:
+            continue
+        half = rem ** 0.5
+        b0 = int(fy - half) - 1
+        b1 = int(fy + half) + 1
+        if b0 < -rc:
+            b0 = -rc
+        if b1 > rc:
+            b1 = rc
+        while b0 <= b1 and (a - fx) ** 2 + (b0 - fy) ** 2 > thr:
+            b0 += 1
+        while b1 >= b0 and (a - fx) ** 2 + (b1 - fy) ** 2 > thr:
+            b1 -= 1
+        if b0 > b1:
+            continue
+        while b0 - 1 >= -rc and (a - fx) ** 2 + (b0 - 1 - fy) ** 2 <= thr:
+            b0 -= 1
+        while b1 + 1 <= rc and (a - fx) ** 2 + (b1 + 1 - fy) ** 2 <= thr:
+            b1 += 1
+        spans.append((a, b0, b1))
+    return tuple(spans)
+
+
+# Span memo shared by every _Occ on the same lattice (origin, extent, res, size,
+# CELL_EPS): the column spans of a capsule, ring or polygon keep-out are a pure
+# function of the lattice and the shape, so a later grid over the same window
+# reuses them. The under-pad shrink rescue rebuilds the whole BGA window for
+# every one-ball attempt while only a few tracks changed since the last
+# (a grid build was 86% of its time on one board); nominal and rescue runs at one rung
+# share keep radii. Bounded: a lattice's memo is cleared at _SPAN_MEMO_MAX
+# entries, and only the _SPAN_LATTICES most recent lattices are kept.
+_SPAN_MEMOS = {}
+_SPAN_MEMO_MAX = 200000
+_SPAN_LATTICES = 4
+
+
+def _lattice_memo(key):
+    m = _SPAN_MEMOS.pop(key, None)
+    if m is None:
+        m = {}
+        while len(_SPAN_MEMOS) >= _SPAN_LATTICES:
+            del _SPAN_MEMOS[next(iter(_SPAN_MEMOS))]
+    elif len(m) >= _SPAN_MEMO_MAX:
+        m.clear()
+    _SPAN_MEMOS[key] = m
+    return m
+
+
 class _Occ:
     """Layered occupancy grid over the BGA escape region.
 
@@ -143,6 +205,19 @@ class _Occ:
         # ball's home exemption lifts `grid`, and must not lift these past
         # the copper KiCad lets reach the edge (see edge_cell).
         self.edge = None
+        self._memo_key = None
+        self._memo = None
+
+    def span_memo(self):
+        """The shared span memo of this lattice (see _SPAN_MEMOS). CELL_EPS
+        is part of the key: the engine raises it on a joint grid after
+        construction, and `cell` (block_poly's bounds) reads it."""
+        key = (self.x0, self.y0, self.x1, self.y1, self.res, self.nx, self.ny,
+               self.CELL_EPS)
+        if key != self._memo_key:
+            self._memo_key = key
+            self._memo = _lattice_memo(key)
+        return self._memo
 
     # The lattice is a NODE lattice: cell (ix, iy) is the point
     # x0 + ix*res (see `xy`), and a coordinate is quantised by truncation.
@@ -200,46 +275,38 @@ class _Occ:
         cx, cy = int(fx), int(fy)
         rc = int(r / self.res) + 2
         thr = (r / self.res) ** 2
-        a0 = cx - rc
-        if a0 < 0:
-            a0 = 0
-        a1 = cx + rc
-        if a1 > self.nx - 1:
-            a1 = self.nx - 1
-        blo_lim = cy - rc
-        if blo_lim < 0:
-            blo_lim = 0
-        bhi_lim = cy + rc
-        if bhi_lim > self.ny - 1:
-            bhi_lim = self.ny - 1
+        # The spans depend on the centre only through its sub-cell offset:
+        # cx, cy are whole numbers and fx - cx is exact (Sterbenz), so
+        # (a - fx) == ((a - cx) - (fx - cx)) bit for bit and every predicate
+        # below is the same float in either frame. A BGA's balls share a few
+        # offsets, so one relative span list serves the whole field; only the
+        # translation and the grid clip run per call.
+        ox = fx - cx
+        oy = fy - cy
+        key = (ox, oy, thr, rc)
+        rel = _REL_DISK_SPANS.get(key)
+        if rel is None:
+            rel = _rel_disk_spans(ox, oy, thr, rc)
+            if len(_REL_DISK_SPANS) >= 100000:
+                _REL_DISK_SPANS.clear()
+            _REL_DISK_SPANS[key] = rel
+        nx1 = self.nx - 1
+        ny1 = self.ny - 1
+        if cx - rc >= 0 and cx + rc <= nx1 and cy - rc >= 0 and cy + rc <= ny1:
+            return [(cx + da, cy + b0, cy + b1) for da, b0, b1 in rel]
         spans = []
-        for a in range(a0, a1 + 1):
-            adx2 = (a - fx) ** 2
-            rem = thr - adx2
-            if rem < 0:
+        for da, db0, db1 in rel:
+            a = cx + da
+            if a < 0 or a > nx1:
                 continue
-            half = rem ** 0.5
-            b0 = int(fy - half) - 1
-            b1 = int(fy + half) + 1
-            if b0 < blo_lim:
-                b0 = blo_lim
-            if b1 > bhi_lim:
-                b1 = bhi_lim
-            # Edge-correct with the ORIGINAL predicate (identical expression
-            # and evaluation order) so membership is bit-identical.
-            while b0 <= b1 and (a - fx) ** 2 + (b0 - fy) ** 2 > thr:
-                b0 += 1
-            while b1 >= b0 and (a - fx) ** 2 + (b1 - fy) ** 2 > thr:
-                b1 -= 1
-            if b0 > b1:
-                continue
-            while b0 - 1 >= blo_lim and \
-                    (a - fx) ** 2 + (b0 - 1 - fy) ** 2 <= thr:
-                b0 -= 1
-            while b1 + 1 <= bhi_lim and \
-                    (a - fx) ** 2 + (b1 + 1 - fy) ** 2 <= thr:
-                b1 += 1
-            spans.append((a, b0, b1))
+            b0 = cy + db0
+            b1 = cy + db1
+            if b0 < 0:
+                b0 = 0
+            if b1 > ny1:
+                b1 = ny1
+            if b0 <= b1:
+                spans.append((a, b0, b1))
         return spans
 
     def _disk(self, x, y, r):
@@ -346,6 +413,16 @@ class _Occ:
                 self.grid[li][s + b0:s + b1 + 1] = run
 
     def _capsule_spans(self, p, q, r):
+        """_capsule_spans_raw through the lattice's span memo. The list is
+        shared: callers iterate it, never change it."""
+        key = ('c', p[0], p[1], q[0], q[1], r)
+        memo = self.span_memo()
+        spans = memo.get(key)
+        if spans is None:
+            spans = memo[key] = self._capsule_spans_raw(p, q, r)
+        return spans
+
+    def _capsule_spans_raw(self, p, q, r):
         """Column spans of the CAPSULE: every cell within `r` of segment p-q,
         in one pass instead of sampling ~25 disks along it and merging.
 
@@ -475,12 +552,17 @@ class _Occ:
         0.131% of the cells genuinely within r (the scallops between sample
         disks), so this is both faster and closer to the real predicate.
         """
+        key = ('s', p[0], p[1], q[0], q[1], r)
+        memo = self.span_memo()
+        runs = memo.get(key)
+        if runs is None:
+            ny = self.ny
+            runs = memo[key] = [(a * ny + b0, a * ny + b1 + 1, b1 - b0 + 1)
+                                for a, b0, b1 in self._capsule_spans(p, q, r)]
         g = self.grid[li]
-        ny = self.ny
         ones = self._ones
-        for a, b0, b1 in self._capsule_spans(p, q, r):
-            s = a * ny
-            g[s + b0:s + b1 + 1] = ones[:b1 - b0 + 1]
+        for s0, s1, n in runs:
+            g[s0:s1] = ones[:n]
 
     def block_poly(self, polys, r, li=None):
         """Keep-out for a custom pad's REAL polygon copper: block every cell
@@ -488,13 +570,28 @@ class _Occ:
         copper layers). The accurate analogue of block_all/block_layer's bbox
         disk -- mirrors the main obstacle map's polygon rasteriser so a
         meander-antenna / comb pad stops phantom-blocking escapes far from any
-        real copper (#232 class, BGA side)."""
+        real copper (#232 class, BGA side). The cell indices come through
+        the lattice's span memo (see _SPAN_MEMOS)."""
+        import numpy as np
+        key = ('p', tuple(tuple(map(tuple, poly)) for poly in polys), r)
+        memo = self.span_memo()
+        hits = memo.get(key)
+        if hits is None:
+            hits = memo[key] = self._poly_hits(polys, r)
+        if not len(hits):
+            return
+        for k in (range(self.nl) if li is None else (li,)):
+            np.frombuffer(self.grid[k], dtype=np.uint8)[hits] = 1
+
+    def _poly_hits(self, polys, r):
+        """block_poly's cells as an array of grid indices (ix * ny + iy).
+        Shared through the span memo: never change it."""
         import numpy as np
         from routing_utils import _kernels
         poly_keepout_cells = _kernels().poly_keepout_cells
         pts = [pt for poly in polys for pt in poly]
         if not pts:
-            return
+            return np.empty(0, dtype=np.int64)
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
         ia, ja = self.cell(min(xs) - r, min(ys) - r)
@@ -509,16 +606,12 @@ class _Occ:
         offs = [0]
         for poly in polys:
             offs.append(offs[-1] + len(poly))
-        hits = poly_keepout_cells(
+        return poly_keepout_cells(
             np.array([(p[0], p[1]) for p in pts], dtype=np.float64),
             np.asarray(offs, dtype=np.int64), thr,
             float(self.x0), float(self.y0), float(self.res),
             max(0, ia), min(self.nx, ib + 1),
             max(0, ja), min(self.ny, jb + 1), self.ny)
-        if not len(hits):
-            return
-        for k in (range(self.nl) if li is None else (li,)):
-            np.frombuffer(self.grid[k], dtype=np.uint8)[hits] = 1
 
     def blocked(self, li, ix, iy):
         return self.grid[li][ix * self.ny + iy]
@@ -554,6 +647,16 @@ class _Occ:
         return bool(t) and (net_id is None or net_id not in self.owned_nets[t])
 
     def ring_spans(self, ring):
+        """_ring_spans_raw through the lattice's span memo; shared, never
+        change it."""
+        key = ('r', tuple(map(tuple, ring)))
+        memo = self.span_memo()
+        spans = memo.get(key)
+        if spans is None:
+            spans = memo[key] = self._ring_spans_raw(ring)
+        return spans
+
+    def _ring_spans_raw(self, ring):
         """Column spans of the lattice points inside `ring`, by even-odd."""
         n = len(ring)
         xs = [p[0] for p in ring]
@@ -578,7 +681,7 @@ class _Occ:
 
     def ring_keep_spans(self, ring, r):
         """Column spans of every cell inside `ring` or within r of it."""
-        spans = self.ring_spans(ring)
+        spans = list(self.ring_spans(ring))
         n = len(ring)
         for i in range(n):
             p, q = ring[i], ring[(i + 1) % n]
@@ -640,17 +743,22 @@ class _Occ:
         e |= off
 
     def mark_soft_layer(self, li, x, y, r, net_id):
+        # The cells of _disk, column run by column run, in its order (the
+        # owner dict's insertion order is unchanged).
         g = self.soft[li]
         ny = self.ny
-        for a, b in self._disk(x, y, r):
-            idx = a * ny + b
-            g[idx] = 1
-            key = (li, idx)
-            owner = self.soft_owner.get(key)
-            if owner is None:
-                self.soft_owner[key] = net_id
-            elif owner != net_id:
-                self.soft_owner[key] = -1
+        ones = self._ones
+        so = self.soft_owner
+        for a, b0, b1 in self._disk_spans(x, y, r):
+            s = a * ny
+            g[s + b0:s + b1 + 1] = ones[:b1 - b0 + 1]
+            for idx in range(s + b0, s + b1 + 1):
+                key = (li, idx)
+                owner = so.get(key)
+                if owner is None:
+                    so[key] = net_id
+                elif owner != net_id:
+                    so[key] = -1
         self.has_soft = True
 
     def soft_foreign(self, li, ix, iy, net_id):
@@ -948,6 +1056,10 @@ def generate_underpad_escape(footprint: Footprint,
     _zone_net_names = {pcb_data.nets[z.net_id].name
                        for z in (getattr(pcb_data, 'zones', None) or [])
                        if z.net_id in pcb_data.nets}
+    # (a net named short in the logs below: its last part, else in full -- two nets never one name)
+    from net_queries import short_net_names
+    _short_nm = short_net_names(pcb_data)
+    _sn = lambda name: _short_nm.get(name, (name or '').split('/')[-1])   # noqa: E731
 
     def is_plane(p):
         # A high-pin-count net is only treated as a plane (skip its fanout, keep
@@ -3112,7 +3224,7 @@ def generate_underpad_escape(footprint: Footprint,
                   + f", {_nd['in_pad']} in pad"
                   + (f", {_nd['shared']} sharing a gap via" if _nd['shared'] else '') + ")"
                   + (f"; {len(_left)} left to the drop pass: "
-                     + ', '.join(f"{q.net_name.split('/')[-1]} {q.pad_number}" for q in _left) if _left else ''))
+                     + ', '.join(f"{_sn(q.net_name)} {q.pad_number}" for q in _left) if _left else ''))
 
     # Plan-follow, part 1 (planned FULL moves, see _move_of): these balls
     # leave the generic phases -- Phase A would lay a surface escape for a
@@ -3819,7 +3931,7 @@ def generate_underpad_escape(footprint: Footprint,
                 q = by_id[i]
                 return (-depth(q), str(q.net_name), str(q.pad_number))
             bl = sorted(bl, key=_bl_key)
-            _bl_names = [by_id[i].net_name.split('/')[-1] for i in bl]
+            _bl_names = [_sn(by_id[i].net_name) for i in bl]
             before = dict(alive)
             s0 = score(alive)
             for pid in bl:
@@ -3891,7 +4003,7 @@ def generate_underpad_escape(footprint: Footprint,
                 if e.get('got') and e['face'] and e['gap'] and e['layer'] and not e['reserve_miss']:
                     continue
                 mv = e['asked']
-                nm = f"{p.net_name.split('/')[-1]} {p.pad_number}"
+                nm = f"{_sn(p.net_name)} {p.pad_number}"
                 ask = (f"{mv.get('kind')}/{mv['face']}/{str(mv.get('layer'))[:1]}"
                        + (f"@({mv['exit'][0]:.2f},{mv['exit'][1]:.2f})" if mv.get('exit') else '@(face only)'))
                 if e.get('got'):
@@ -3903,7 +4015,7 @@ def generate_underpad_escape(footprint: Footprint,
                 else:
                     print(f"    {nm}: asked {ask} -> NOT escaped")
             for nm, why in neg_log:
-                print(f"    negotiation {nm.split('/')[-1]}: {why}")
+                print(f"    negotiation {_sn(nm)}: {why}")
 
     n_db_esc = 0
     # (the joint escape: part 2 runs BEFORE the generic phases -- after them,
@@ -3992,7 +4104,7 @@ def generate_underpad_escape(footprint: Footprint,
         if verbose:
             print(f"  Plan straps: {_laid}/{len(_strap_balls) + len(_plane_straps)} laid"
                   + (f"; {len(_back)} left to the generic phases (a plane ball's to the drop pass): "
-                     + ', '.join(f"{_q.net_name.split('/')[-1]} {_q.pad_number}" for _q in _back) if _back else ''))
+                     + ', '.join(f"{_sn(_q.net_name)} {_q.pad_number}" for _q in _back) if _back else ''))
 
     if joint:
         inner_pads = _generic_phases()

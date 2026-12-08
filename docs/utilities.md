@@ -2644,6 +2644,15 @@ still replay.
   `made_room`, #1681). Quarter-turn rotations are tried unless `--no-rotate`;
   `--beneath-only` moves only the passives under a BGA's package and keeps
   them there.
+- **What a move may not do.** A part with a track of its own net
+  DEAD-ENDING on one of its pads -- an end on the pad's copper that no other
+  segment and no via of the net shares -- is not moved: the track would stay
+  where it was, its end on no copper. An end the copper shares (a polyline's
+  vertex across the pad, a T, a dog-bone's end at a via in the pad) is no
+  such tie, nor is a via on a pad. A held part is still graded with the
+  movers: a graze it starts with counts as an initial violation, and stays
+  unresolved unless the via nudge frees it -- named on a `HELD` line, and
+  in the result's `held` list.
 - **Holes.** A cap pad is held off a via's copper at the pair's clearance and
   off its DRILL at the copper-to-hole clearance KiCad grades: the project's
   `min_hole_clearance` (never the fab-floor origin), a `.kicad_dru`
@@ -2763,8 +2772,15 @@ to make, and runs each step as its own process in `<output>.autoroute/`:
 5. **Diff pairs**: name-detected pairs routed first with `route_diff.py`. A
    pair net the step leaves in a track or via DRC violation (by `check_drc`,
    against the board before the step) is ripped and routed again on its own with
-   `route.py --force-reroute`, single-ended; a net that route lays no copper
-   for keeps its pair copper.
+   `route.py --force-reroute`, single-ended, named exactly where that name
+   selects it alone (`route_diff.py` records the pairs it routes protected,
+   #521, and only an exact name lifts that); a net that route lays no copper
+   for keeps its pair copper. What its single-ended fallback laid for a pair
+   it could not couple is taken up (by uuid against the step's input, an
+   earlier step's escapes kept): the route step routes those members with
+   every other net. Laid first, one at a time, such a member ran along an edge
+   connector's finger row just past the fingers' inner ends and sealed their
+   only exits.
 6. **Route**: `route.py` over every net, with the poured nets and rails as
    power nets, a finer grid around fine-pitch parts and deeper rip-up on
    congested boards; the members of any pair `route_diff.py` could not couple
@@ -3345,10 +3361,11 @@ python3 py_tools/check_reference_plane.py routed.kicad_pcb [--nets GLOB ...] \
   a row of vias cuts in a plane counts like a split between two pours. On a
   split plane -- a board-wide pour under higher-priority pours of other nets on
   the same layer -- a zone also gives way to each higher-priority zone of another
-  net, at the larger of the two zones' clearances, as KiCad's filler does, so the
-  gap around a power island reads as a gap and not as the pour beneath it. This
-  reading is the tool's own; the routing engine's fill model does not keep one
-  pour clear of another (#483).
+  net, at the larger of the two zones' clearances, so the gap around a power
+  island reads as a gap and not as the pour beneath it. This reading gives way
+  to the island's whole outline; the routing engine's fill model gives way to
+  the fill the island keeps, as KiCad's filler does, and a pour of the same
+  priority does not carve it (#483).
 - Tracks are followed as chains: a net's segments on a layer, joined where
   exactly two of them meet. A `crossing` is a void the track enters and leaves
   over copper (a track ending in a void does not cross it); `void_mm` is the

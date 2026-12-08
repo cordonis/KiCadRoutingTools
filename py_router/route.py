@@ -310,8 +310,7 @@ _FINALIZE_ROUTE_KNOBS = (
     'mps_unroll', 'mps_reverse_rounds', 'mps_layer_swap',
     'mps_segment_intersection', 'keepout_enabled', 'keepout_layer',
     'guide_corridor_enabled', 'guide_corridor_layer', 'guide_corridor_spacing',
-    'bus_enabled', 'bus_detection_radius', 'bus_attraction_radius',
-    'bus_attraction_bonus', 'bus_min_nets',
+    'bus_enabled', 'bus_detection_radius', 'bus_min_nets',
     'keep_away', 'keep_away_free', 'keep_away_cost',
     # Net-filtered keep-outs (net_keepouts.py), resolved from the step's
     # .kicad_dru: a reconnect of a bound net must stay out of the regions the
@@ -1378,8 +1377,9 @@ def _verified_pour_reaudit(snap, scope, custody, pcb_data, output_file,
             return CopperView(pcb_data,
                               [s for _l in segs.values() for s in _l],
                               [v for _l in vias.values() for v in _l])
-        bmap = net_connectivity_map(_view(_verified_pour_snapshot_rd(snap)))
-        amap = net_connectivity_map(_view(results_data))
+        _bv = _view(_verified_pour_snapshot_rd(snap))
+        bmap = net_connectivity_map(_bv)
+        amap = net_connectivity_map(_view(results_data), reuse=(_bv, bmap))
         nb = pcb_data
         moved = snap['poses'] != _footprint_poses(pcb_data)
         swapped = len(results_data.get('pad_swaps') or ()) > len(
@@ -1388,7 +1388,7 @@ def _verified_pour_reaudit(snap, scope, custody, pcb_data, output_file,
         bp = parse_kicad_pcb(snap['file'])
         nb = parse_kicad_pcb(output_file)
         bmap = net_connectivity_map(bp)
-        amap = net_connectivity_map(nb)
+        amap = net_connectivity_map(nb, reuse=(bp, bmap))
         moved = _footprint_poses(bp) != _footprint_poses(nb)
         swapped = False
     ids = {n.name: i for i, n in nb.nets.items()}
@@ -1935,7 +1935,11 @@ def _late_dangling_via_sweep1166(pcb_data, output_file, return_results,
         gone = {id(x) for x in removed + dropped}
         # #1372: a via that was the only thing joining two track ends is
         # removed with a connector track joining the ends; it is new copper.
+        # A tee tail is cut at its body anchor, which replaces the
+        # input segment with the shortened copy.
         welded = list(_stats.get('added') or [])
+        trims = list(_stats.get('trim_added') or [])
+        added = welded + trims
         if return_results:
             for r in rd.get('results') or []:
                 for key in ('new_segments', 'new_vias'):
@@ -1954,7 +1958,12 @@ def _late_dangling_via_sweep1166(pcb_data, output_file, return_results,
                 rd.setdefault('results', []).append({
                     'new_segments': welded, 'new_vias': [],
                     'cleanup': 'dangling_via_weld'})
-                pcb_data.segments.extend(welded)
+            if trims:
+                rd.setdefault('results', []).append({
+                    'new_segments': trims, 'new_vias': [],
+                    'cleanup': 'tee_tail_trim'})
+            if added:
+                pcb_data.segments.extend(added)
             bump_copper_epoch(pcb_data)
             n_s, n_v = len(removed), len(dropped)
         else:
@@ -1964,7 +1973,7 @@ def _late_dangling_via_sweep1166(pcb_data, output_file, return_results,
                 print(f"  WARNING: dangling-via sweep (#1166): chose "
                       f"{len(removed)} segment(s) and {len(dropped)} via(s), "
                       f"found {n_s} and {n_v} in the written file")
-            if welded:
+            if added:
                 from kicad_parser import board_uses_name_nets
                 from kicad_writer import generate_segment_sexpr
                 with open(output_file, 'r', encoding='utf-8') as _f:
@@ -1973,20 +1982,25 @@ def _late_dangling_via_sweep1166(pcb_data, output_file, return_results,
                 _sx = [generate_segment_sexpr(
                     (w.start_x, w.start_y), (w.end_x, w.end_y), w.width, w.layer,
                     w.net_id, name_of.get(w.net_id) if _v10 else None)
-                    for w in welded]
+                    for w in added]
                 _lp = _content.rfind(')')
                 _content = _content[:_lp] + '\n'.join(_sx) + '\n' + _content[_lp:]
                 with open(output_file, 'w', encoding='utf-8') as _f:
                     _f.write(_content)
         _tails = _stats.get('tails', 0)
+        # A trimmed segment is stripped and its shortened copy written, so
+        # it is in n_s; it was shortened, not removed.
+        n_cut = max(n_s - len(trims), 0)
         print(f"  Dangling vias (#1166, end of run): removed {n_v} "
-              f"via(s) joining fewer than two layers and {n_s} "
+              f"via(s) joining fewer than two layers and {n_cut} "
               f"segment(s) of the branches they ended, on "
               f"{_stats.get('nets', 0)} net(s)"
               + (f" ({_tails} of the segments were dead tails on finished "
                  f"nets, #1372)" if _tails else "")
               + (f"; welded {len(welded)} pair(s) of track ends that met "
-                 f"inside a removed via's barrel (#1372)" if welded else ""))
+                 f"inside a removed via's barrel (#1372)" if welded else "")
+              + (f"; trimmed {len(trims)} tee tail(s) back to their body "
+                 f"anchor" if trims else ""))
         return n_s, n_v
     except Exception as _e:                                     # noqa: BLE001
         print(f"  (end-of-run dangling-via sweep skipped: "
@@ -2660,8 +2674,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 direction_preference_cost: int = defaults.DIRECTION_PREFERENCE_COST,
                 bus_enabled: bool = False,
                 bus_detection_radius: float = 5.0,
-                bus_attraction_radius: float = 5.0,
-                bus_attraction_bonus: int = 5000,
                 bus_min_nets: int = 2,
                 guide_corridor_enabled: bool = False,
                 guide_corridor_layer: str = "User.1",
@@ -3626,7 +3638,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         max_probe_iterations=max_probe_iterations, heuristic_weight=heuristic_weight,
         turn_cost=turn_cost, direction_preference_cost=direction_preference_cost,
         bus_enabled=bus_enabled, bus_detection_radius=bus_detection_radius,
-        bus_attraction_radius=bus_attraction_radius, bus_attraction_bonus=bus_attraction_bonus,
         bus_min_nets=bus_min_nets,
         guide_corridor_enabled=guide_corridor_enabled, guide_corridor_layer=guide_corridor_layer,
         guide_corridor_spacing=guide_corridor_spacing,
@@ -4000,10 +4011,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # it in both --nets and --rip-existing-nets is a no-op. Warn instead of
     # staying silent.
     if rip_existing_nets and net_names:
-        from net_queries import matches_net_filter as _mnf_ripwarn
+        from net_queries import matches_net_filter as _mnf_ripwarn, board_net_names as _bnn_ripwarn
+        _bn_ripwarn = _bnn_ripwarn(pcb_data)
         _rip_noop = [n for n, _reason in _already_routed
                      if not _reason.startswith('Only')
-                     and _mnf_ripwarn(n, rip_existing_nets)]
+                     and _mnf_ripwarn(n, rip_existing_nets, _bn_ripwarn)]
         if _rip_noop:
             print(f"WARNING: {len(_rip_noop)} net(s) named in both --nets and "
                   f"--rip-existing-nets are already fully connected and will "
@@ -4047,13 +4059,15 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             and (output_file or return_results)
             and not _plane_finalize_active()
             and os.environ.get('KICAD_PLANE_FINALIZE', '1') == '1'):
-        from net_queries import matches_net_filter as _mnf1112
+        # (`net_names` are names, resolved exactly -- resolve_net_ids -- never
+        # patterns: a zone net is in scope when it is one of them)
+        _scope1112 = set(net_names or ())
         _finalize_zone_nets1112 = sorted({
             pcb_data.nets[_z.net_id].name for _z in pour_zones(pcb_data.zones)
             if _z.net_id in pcb_data.nets and _z.net_id != 0
             and (_z.layer or '').endswith('.Cu')
             and (not net_names
-                 or _mnf1112(pcb_data.nets[_z.net_id].name, net_names))})
+                 or pcb_data.nets[_z.net_id].name in _scope1112)})
     if not net_ids and _finalize_zone_nets1112:
         print(f"All nets are already connected by the router's fill model - "
               f"nothing to route; continuing to the plane finalize for "
@@ -4468,7 +4482,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # 'no rippable blockers found'.
     existing_rippable: List[int] = []
     if rip_existing_nets:
-        from net_queries import matches_net_filter
+        from net_queries import matches_net_filter, board_net_names
+        _bn_rip = board_net_names(pcb_data)     # (a literal names the net it is: named_net)
         to_route_set = set(all_net_ids_to_route)
         # A TEARDROP zone is routing output on a signal net, not a pour: a
         # teardropped net stays rip-eligible (`pour_zones`, #1164).
@@ -4482,7 +4497,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             net = pcb_data.nets.get(nid)
             if not net or not net.name:
                 continue
-            if matches_net_filter(net.name, rip_existing_nets):
+            if matches_net_filter(net.name, rip_existing_nets, _bn_rip):
                 existing_rippable.append(nid)
         # #521: protected nets (length-matched groups, routed diff pairs --
         # recorded in the sibling .kicad_pro by the step that made them) are
@@ -4626,10 +4641,21 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # unrecoverable victims were term3_ecp5's +1V1//PF37+//PE26+ opens.
     # The sub-run falls back to hinted #103 authority only (explicitly
     # ripped nets join its routing scope as first-class targets).
+    # So EVERY run without a final reconciliation of its own takes no
+    # candidate unless its caller says so. (Its casualty reconcile still
+    # runs, but only puts a victim's copper back where it is still clear,
+    # else keeps a stub; the reconciliation's retries are what it lacks.)
+    # The plane repair's sub-runs (a tap's immediate
+    # reconnect, the end-of-run reconnect, a region join's strap) pass
+    # final_reconcile=False too, and one of them -- reconnecting the net a
+    # supply pad's via had taken up -- took up a third net's escape and left
+    # it a stub: the tap stood, counted as one net routed again, and the
+    # third net shipped open.
     if (rip_preexisting
             if rip_preexisting is not None
-            else os.environ.get('KICAD_RIP_PREEXISTING', '1') != '0'):
-        from net_queries import split_net_patterns, net_pattern_matches
+            else final_reconcile and os.environ.get('KICAD_RIP_PREEXISTING', '1') != '0'):
+        from net_queries import split_net_patterns, net_pattern_matches, board_net_names
+        _pe_names = board_net_names(pcb_data)   # (a literal names the net it is: named_net)
         _pe_to_route = set(all_net_ids_to_route)
         _pe_zone_nids = {z.net_id for z in pour_zones(pcb_data.zones)}
         _pe_seen = set(existing_rippable)
@@ -4660,7 +4686,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # selectable by name, so those don't read as negations here).
             _, _pe_exc = split_net_patterns(_pe_caller_pats, {_pe_net.name})
             if (_pe_net.name in _pe_off
-                    or any(net_pattern_matches(_pe_net.name, _p) for _p in _pe_exc)):
+                    or any(net_pattern_matches(_pe_net.name, _p, _pe_names) for _p in _pe_exc)):
                 continue
             _pe_auto.append(_nid)
         if _pe_auto:
@@ -6347,9 +6373,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                          (getattr(state, 'terminal_restores', None)
                           or {}).items() if v != 'full'},
         }
+        from net_queries import short_net_names as _snn734
+        _short734 = _snn734(pcb_data)
         for _bk, _bs in _b734.items():
             if _bs:
-                _nmz = sorted((pcb_data.nets[n].name.split('/')[-1]
+                _nmz = sorted((_short734.get(pcb_data.nets[n].name, pcb_data.nets[n].name)
                                if n in pcb_data.nets else str(n))
                               for n in _bs)[:12]
                 print(f"  [scope-dbg] disturbed[{_bk}] = {len(_bs)}: {_nmz}")
@@ -6373,7 +6401,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         # _preexisting_rips registry (or its entry was replaced by the
         # rip/restore machinery, dropping the flag) and still audits.
         if os.environ.get('KICAD_SCOPE_DEBUG'):
-            _nm734 = (pcb_data.nets[_nid].name.split('/')[-1]
+            from net_queries import short_net_names as _snn734b
+            _nm734 = (_snn734b(pcb_data).get(pcb_data.nets[_nid].name, pcb_data.nets[_nid].name)
                       if _nid in pcb_data.nets else str(_nid))
             print(f"  [scope-dbg] audit {_nm734}: registered="
                   f"{_nid in _pe_reg734} "
@@ -7492,6 +7521,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     def _cap_moves_to_file666(board_file, where):
         """CLI: apply every unapplied queued move to `board_file`."""
         _pend = _take_shipped666(_cap_moves_pending666(), where, board_file)
+        if _pend:
+            # (...each checked again against the board as it now is: a net
+            # routed after it was queued may have taken its place)
+            from net_rescue import recheck_cap_moves
+            _pend = recheck_cap_moves(pcb_data, _pend, config)
         if not _pend:
             return
         try:
@@ -7590,6 +7624,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         staged board, at the CLI's sequence point; with no staged board the
         re-weld is the applier's (marked so in pending_cap_moves)."""
         _pend = _take_shipped666(_cap_moves_pending666(), where)
+        if _pend:
+            # (...each checked again against the board as it now is, as the
+            # CLI's are: net_rescue.recheck_cap_moves)
+            from net_rescue import recheck_cap_moves
+            _pend = recheck_cap_moves(pcb_data, _pend, config)
         if not _pend:
             return
         from net_rescue import mirror_cap_moves, cap_move_reweld_spec
@@ -8094,10 +8133,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # scoped retry chain `route.py --nets 'SDRAM_*'` after a pour
             # is a realistic shape that hits this).
             if net_names:
-                from net_queries import matches_net_filter as _mnf9
-                _excluded9 = sorted({n for n, _l in _zpairs
-                                     if not _mnf9(n, net_names)})
-                _zpairs = [(n, l) for n, l in _zpairs if _mnf9(n, net_names)]
+                # (`net_names` are names, resolved exactly: a zone net is in
+                # scope when it is one of them, never a namesake of one)
+                _scope9 = set(net_names)
+                _excluded9 = sorted({n for n, _l in _zpairs if n not in _scope9})
+                _zpairs = [(n, l) for n, l in _zpairs if n in _scope9]
                 if _excluded9:
                     print(f"{RED}  Plane finalize: zone net(s) "
                           f"{', '.join(_excluded9)} are OUTSIDE this route's "
@@ -9065,7 +9105,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _names = [n for n in (_names or []) if n not in _off103]
                 if not (_names and net_names):
                     return list(_names or [])
-                from net_queries import matches_net_filter as _mnf
                 # PROTECTED names are dropped here UNCONDITIONALLY: the
                 # #521 override door ("an exact name overrides") exists for
                 # DELIBERATE operator naming, and #103 hints are machine-
@@ -9079,11 +9118,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _zone_ids103 = {z.net_id
                                 for z in (getattr(pcb_data, 'zones', None)
                                           or [])}
+                _scope103 = set(net_names)
                 _keep103 = []
                 for _bn in _names:
                     if _bn in _prot103:
                         continue                       # protected: NEVER
-                    if _mnf(_bn, net_names):
+                    if _bn in _scope103:
                         _keep103.append(_bn)          # in scope: as before
                         continue
                     _bid = next((i for i, nn in pcb_data.nets.items()
@@ -9179,7 +9219,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _pw5 = list(_rk.get('power_nets_widths') or [])
                 if len(_pn5) != len(_pw5):
                     return
-                from net_queries import matches_net_filter as _mnf5
+                from net_queries import identify_power_nets as _ipn5, literal_net_pattern as _lit5
+                # (the nets the caller's --power-nets give a width, as the
+                # width channel itself reads them -- identify_power_nets)
+                _explicit5 = _ipn5(pcb_data, _pn5, _pw5) if _pn5 else {}
                 _tw5 = _rk.get('track_width') or config.track_width
                 for _nid5 in sorted(_ids):
                     _w5 = _orig_w5.get(_nid5, 0.0)
@@ -9187,9 +9230,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                             if _nid5 in pcb_data.nets else None)
                     if not _nm5 or _w5 <= (_tw5 or 0.0) + 1e-6:
                         continue
-                    if _pn5 and _mnf5(_nm5, _pn5):
+                    if _nid5 in _explicit5:
                         continue  # explicit power width wins
-                    _pn5.append(_nm5)
+                    _pn5.append(_lit5(_nm5))
                     _pw5.append(_w5)
                     print(f"  Preserving routed width {_w5}mm for reconciled "
                           f"net {_nm5} (original copper was wider than this "
@@ -10650,12 +10693,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                            for s in _l],
                                           [v for _l in _orig_via_by_net.values()
                                            for v in _l]))
-                _before_map = net_connectivity_map(
-                    CopperView(pcb_data, _b_segs, _b_vias))
+                _before_view = CopperView(pcb_data, _b_segs, _b_vias)
+                _before_map = net_connectivity_map(_before_view)
                 _after_map = net_connectivity_map(
                     CopperView(pcb_data,
                                [s for _l in _after_s.values() for s in _l],
-                               [v for _l in _after_v.values() for v in _l]))
+                               [v for _l in _after_v.values() for v in _l]),
+                    reuse=(_before_view, _before_map))
                 _name_of = (lambda nid: (pcb_data.nets[nid].name
                                          if nid in pcb_data.nets
                                          else f"Net {nid}"))
@@ -10664,7 +10708,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _before_pcb = _pk600(input_file)
                 _after_pcb = _pk600(output_file)
                 _before_map = net_connectivity_map(_before_pcb)
-                _after_map = net_connectivity_map(_after_pcb)
+                _after_map = net_connectivity_map(
+                    _after_pcb, reuse=(_before_pcb, _before_map))
                 _name_of = (lambda nid: (_after_pcb.nets[nid].name
                                          if nid in _after_pcb.nets
                                          else f"Net {nid}"))
@@ -10997,7 +11042,7 @@ For differential pair routing, use route_diff.py:
                         help="Net ordering strategy: mps (default, crossing conflicts), "
                              "inside_out, original, or bus (detected bus groups first, "
                              "members middle-out, rest by mps; ordering only -- "
-                             "corridor attraction still needs --bus)")
+                             "keeping to a corridor still needs --bus)")
     parser.add_argument("--direction", "-d", choices=["forward", "backward"],
                         default=None,
                         help="Direction search order for each net route")
@@ -11164,14 +11209,6 @@ For differential pair routing, use route_diff.py:
                         help="Enable auto-detection and routing of bus groups (nets with clustered endpoints)")
     parser.add_argument("--bus-detection-radius", type=float, default=defaults.BUS_DETECTION_RADIUS,
                         help=f"Max endpoint distance to form bus in mm (default: {defaults.BUS_DETECTION_RADIUS})")
-    parser.add_argument("--bus-attraction-radius", type=float, default=defaults.BUS_ATTRACTION_RADIUS,
-                        help=f"Reach of the bus attraction around the group's planned corridor (else an "
-                             f"already-routed neighbour's track) in mm; the pull falls off quadratically "
-                             f"to 0 here (default: {defaults.BUS_ATTRACTION_RADIUS})")
-    parser.add_argument("--bus-attraction-bonus", type=int, default=defaults.BUS_ATTRACTION_BONUS,
-                        help=f"Strength of the bus attraction: a step near the planned corridor (else the "
-                             f"routed neighbour) and moving along it costs up to bonus/50 percent less, capped "
-                             f"at 90%% -- 4500 and above is full strength (default: {defaults.BUS_ATTRACTION_BONUS})")
     parser.add_argument("--bus-min-nets", type=int, default=defaults.BUS_MIN_NETS,
                         help=f"Minimum nets to form a bus group (default: {defaults.BUS_MIN_NETS})")
     parser.add_argument("--guide-corridor", action="store_true",
@@ -11467,6 +11504,9 @@ For differential pair routing, use route_diff.py:
     # #530 decision 4: likewise for the via -- omitted, each net's via is its
     # own class / rule draw size (per-net via rungs in the obstacle map).
     _vs_explicit = args.via_size is not None or args.via_drill is not None
+    # #2113: an EXPLICIT pair (both given) -- its own ring caps the board
+    # ring held when the fab floor pins it (fab_tiers.resolve_via_pair)
+    _vp_explicit = args.via_size is not None and args.via_drill is not None
     # #1842: --via-span is checked against the board's own stack, and a micro
     # via span draws the Default class's MICRO via where no size is given, on
     # every net (a class's via_diameter is its through via's). The fab
@@ -11559,6 +11599,7 @@ For differential pair routing, use route_diff.py:
     __import__('fab_tiers').set_policy_from_args(args, args.input_file)
     _pinned_floors = enforce_fab_floors(
         count_copper_layers_in_file(args.input_file),
+        via_explicit=_vp_explicit,
         track_width=getattr(args, 'track_width', None),
         clearance=getattr(args, 'clearance', None),
         clearance_ceiling=getattr(args, 'clearance_ceiling', None),
@@ -11974,8 +12015,6 @@ For differential pair routing, use route_diff.py:
                 direction_preference_cost=args.direction_preference_cost,
                 bus_enabled=args.bus,
                 bus_detection_radius=args.bus_detection_radius,
-                bus_attraction_radius=args.bus_attraction_radius,
-                bus_attraction_bonus=args.bus_attraction_bonus,
                 bus_min_nets=args.bus_min_nets,
                 guide_corridor_enabled=args.guide_corridor,
                 guide_corridor_layer=args.guide_corridor_layer,

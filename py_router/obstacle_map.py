@@ -413,7 +413,8 @@ def copper_snapshot(pcb_data, previous=None) -> dict:
 
     Copies, so copper a later pass edits in place still diffs as removed with
     the values it was stamped at; entries unchanged since `previous` reuse
-    its copies."""
+    its copies. A copper graphic is input art no pass edits (#337), so it
+    stands for its own copy (a large board's art was ~89k copies a call)."""
     import copy
     pool = {k: list(v) for k, v in previous.items()} if previous else {}
     out: dict = {}
@@ -422,7 +423,8 @@ def copper_snapshot(pcb_data, previous=None) -> dict:
         for o in objs:
             k = keyf(o)
             lst = pool.get(k)
-            out.setdefault(k, []).append(lst.pop() if lst else copy.copy(o))
+            out.setdefault(k, []).append(
+                lst.pop() if lst else (o if getattr(o, 'graphic', False) else copy.copy(o)))
     return out
 
 
@@ -897,33 +899,44 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
     if _filled:
         _clip = getattr(pcb_data.board_info, 'board_bounds', None)
         _fps = getattr(pcb_data, 'footprints', None) or {}
+        # One stamp per target map and kind at the end, not two per shape:
+        # the adds are refcount increments, so their order is immaterial.
+        _int_batches: Dict[tuple, tuple] = {}
+
+        def _int_add(target, kind, rows):
+            _int_batches.setdefault((id(target), kind), (target, kind, []))[2].append(rows)
         for _sh in _filled:
             if _skip(_sh.net_id):
                 continue
             if _only is not None:
                 raise DeltaIneligible('filled copper graphic')
-            _gx, _gy = filled_graphic_interior_cells(pcb_data, coord, _sh, _clip)
-            if not len(_gx):
+            _vrows = filled_graphic_interior_runs(pcb_data, coord, _sh, _clip)
+            if not len(_vrows):
                 continue
             _lift = (filled_graphic_lift_nets(_sh, _own_pad_nets, _fps)
                      if _own_pad_nets else frozenset())
             _target = _lift_target if _lift else obstacles
             _li = layer_map.get(_sh.layer)
             if _li is not None:
-                _rows = filled_graphic_interior_spans(_gx, _gy, _li)
-                _target.add_blocked_cell_spans_batch(_rows)
+                _rows = _interior_run_rows(_vrows, _li)
+                _int_add(_target, 'cells', _rows)
                 for _ln in _lift:
                     _own_pad_rows.setdefault(_ln, []).append(_rows)
             # A via spans the stack, so the interior blocks one on any layer --
             # on a net tie for the tied nets too: a drill there cuts the bridge
             # (see _lift_hole_clr above), so those rows are never lifted.
-            _vrows = filled_graphic_interior_spans(_gx, _gy)
             if _is_tie(_sh.owner_ref):
-                obstacles.add_blocked_via_spans_batch(_vrows)
+                _int_add(obstacles, 'vias', _vrows)
             else:
-                _target.add_blocked_via_spans_batch(_vrows)
+                _int_add(_target, 'vias', _vrows)
                 for _ln in _lift:
                     _own_pad_via_rows.setdefault(_ln, []).append(_vrows)
+        for _target, _kind, _arrs in _int_batches.values():
+            _all = np.ascontiguousarray(np.concatenate(_arrs) if len(_arrs) > 1 else _arrs[0])
+            if _kind == 'cells':
+                _target.add_blocked_cell_spans_batch(_all)
+            else:
+                _target.add_blocked_via_spans_batch(_all)
 
     # Add vias as obstacles (excluding nets we'll route)
     _n_vias = len(_vias)
@@ -1293,6 +1306,12 @@ def _points_edge_distance(px, py, x1, y1, x2, y2):
     return out
 
 
+# Rows x max(columns, edges) up to which `_scanline_inside_rows` evaluates
+# every row at once (a few int64 arrays of that size); larger polygons -- a
+# whole-board ring keep-out -- keep the per-row scan.
+_SCANLINE_DENSE_MAX = 4_000_000
+
+
 def _scanline_inside_rows(px_axis, py_axis, x1, y1, x2, y2):
     """Even-odd inside test for a (rows x cols) cell grid, one scanline per
     row: O(rows x edges) instead of the dense (cells x edges) ray cast (#546
@@ -1310,6 +1329,26 @@ def _scanline_inside_rows(px_axis, py_axis, x1, y1, x2, y2):
     if nx == 0 or x1.size == 0:
         return out
     safe_dy = np.where(y2 - y1 == 0, 1.0, y2 - y1)
+    if (ny * max(nx, x1.size) <= _SCANLINE_DENSE_MAX
+            and (nx < 2 or not (px_axis[1:] < px_axis[:-1]).any())):
+        # Every row at once instead of a Python loop per row (a pad array's
+        # ~5 mm diamonds are ~100 rows each, 7,564 of them): the same
+        # intercept expression per element; each qualifying intercept c is
+        # placed at the first cell centre >= c, and a running sum along the
+        # row counts the intercepts <= each centre, so `total - that` is the
+        # count strictly greater -- what `size - searchsorted(side='right')`
+        # counts below. Placing by searchsorted needs ascending centres; an
+        # unsorted px_axis takes the loop, which never relied on it.
+        pyc = py_axis[:, np.newaxis]
+        cond = (y1 > pyc) != (y2 > pyc)                       # (ny, edges)
+        xi = (x2 - x1) * (pyc - y1) / safe_dy + x1            # (ny, edges)
+        rows, cols = np.nonzero(cond)
+        first = np.searchsorted(px_axis, xi[rows, cols], side='left')
+        le = np.bincount(rows * (nx + 1) + first,
+                         minlength=ny * (nx + 1)).reshape(ny, nx + 1)
+        le = np.cumsum(le[:, :nx], axis=1)
+        gt = cond.sum(axis=1)[:, np.newaxis] - le
+        return (gt & 1).astype(bool)
     for j in range(ny):
         py = py_axis[j]
         cond = (y1 > py) != (y2 > py)
@@ -1570,11 +1609,22 @@ def filled_graphic_interior_cells(pcb_data, coord: GridCoord, shape,
     other net and its net's target, and stamping its cells would seal it --
     #907's failure mode, which #908's per-segment lift exists to avoid.
     """
+    box = _filled_graphic_interior_box(pcb_data, coord, shape, clip_bounds)
+    if box is None:
+        return np.empty(0, np.int32), np.empty(0, np.int32)
+    gx_lo, gy_lo, nx, _ny, mask = box
+    return _box_masked_cells(gx_lo, gy_lo, nx, mask)
+
+
+def _filled_graphic_interior_box(pcb_data, coord: GridCoord, shape, clip_bounds=None):
+    """`filled_graphic_interior_cells` as its raster box: ``(gx_lo, gy_lo,
+    nx, ny, mask)`` (the flattened (ny, nx) layout of `_rasterize_polygon_box`),
+    or None when the shape covers no cell centre."""
     from check_pads import pad_outline_polygon
     gx_lo, gy_lo, nx, ny, inside, _ = _rasterize_polygon_box(
         shape.ring, coord, 0.0, clip_bounds=clip_bounds)
     if inside is None or not inside.any():
-        return np.empty(0, np.int32), np.empty(0, np.int32)
+        return None
     mask = inside
     fp = ((getattr(pcb_data, 'footprints', None) or {}).get(shape.owner_ref)
           if shape.owner_ref else None)
@@ -1597,7 +1647,21 @@ def filled_graphic_interior_cells(pcb_data, coord: GridCoord, shape,
                     mask = inside.copy()
                 mask[(pgy[sel].astype(np.int64) - gy_lo) * nx
                      + (pgx[sel].astype(np.int64) - gx_lo)] = False
-    return _box_masked_cells(gx_lo, gy_lo, nx, mask)
+    return gx_lo, gy_lo, nx, ny, mask
+
+
+def _box_column_runs(gx_lo: int, gy_lo: int, nx: int, ny: int, mask):
+    """A box raster's True cells as maximal column runs, ``(K, 3)`` int32
+    [gx, gy_lo, gy_hi] ordered by (gx, gy_lo) -- what
+    `filled_graphic_interior_spans` makes of `_box_masked_cells`, without
+    materializing a row per cell."""
+    edges = np.zeros((nx, ny + 2), dtype=np.int8)
+    edges[:, 1:-1] = np.asarray(mask, dtype=bool).reshape(ny, nx).T
+    d = np.diff(edges, axis=1)
+    s_col, s_row = np.nonzero(d == 1)        # run starts, by column then row
+    _e_col, e_row = np.nonzero(d == -1)      # run ends (exclusive), same order
+    return np.column_stack([s_col + gx_lo, s_row + gy_lo,
+                            e_row - 1 + gy_lo]).astype(np.int32)
 
 
 def _drop_own_pad_via_sites(spans, pcb_data, owner_ref, net_ids,
@@ -1607,31 +1671,107 @@ def _drop_own_pad_via_sites(spans, pcb_data, owner_ref, net_ids,
     keep-out leaves open (KiCad accepts a via on a net tie's pad, drill
     overlapping the bridge, and grades one beside the pad).
     Returned as one-cell span rows when anything is dropped."""
-    from check_drc import point_to_pad_distance
+    from check_drc import point_to_pad_distance, _pad_reach_box
     fp = (getattr(pcb_data, 'footprints', None) or {}).get(owner_ref)
     pads = [p for p in (fp.pads if fp is not None else ()) if p.net_id in net_ids]
     if not pads:
         return spans
-    cells, dropped = [], False
-    for gx, lo, hi in spans.tolist():
-        for gy in range(lo, hi + 1):
-            x, y = coord.to_float(gx, gy)
-            if any(point_to_pad_distance(x, y, p) <= 0.0 for p in pads):
-                dropped = True
-            else:
-                cells.append((gx, gy, gy))
-    if not dropped:
+    # Every cell of the spans in order (column by column, rows ascending), at
+    # the coordinates GridCoord.to_float gives it. A cell is on a pad only
+    # inside the box holding all that pad's copper, so only those cells get
+    # the exact test; a scalar polygon distance per cell per pad was most of a
+    # rescue map build on a board with custom-pad net ties.
+    sp = np.asarray(spans, dtype=np.int64).reshape(-1, 3)
+    lens = sp[:, 2] - sp[:, 1] + 1
+    if not len(sp) or lens.sum() <= 0:
         return spans
-    return np.array(cells, dtype=np.int32).reshape(-1, 3)
+    gx = np.repeat(sp[:, 0], lens)
+    gy = np.repeat(sp[:, 1], lens) + (np.arange(int(lens.sum()))
+                                     - np.repeat(np.cumsum(lens) - lens, lens))
+    xs = gx * coord.grid_step
+    ys = gy * coord.grid_step
+    on = np.zeros(len(gx), dtype=bool)
+    for p in pads:
+        bx0, by0, bx1, by1 = _pad_reach_box(p)
+        for i in np.flatnonzero(~on & (xs >= bx0) & (xs <= bx1) & (ys >= by0) & (ys <= by1)):
+            if point_to_pad_distance(float(xs[i]), float(ys[i]), p) <= 0.0:
+                on[i] = True
+    if not on.any():
+        return spans
+    keep = ~on
+    return np.column_stack([gx[keep], gy[keep], gy[keep]]).astype(np.int32).reshape(-1, 3)
 
 
 def filled_graphic_interior_spans(gx, gy, layer_idx=None):
-    """Cells as SPAN rows (#815 form): ``(K, 3)`` [gx, gy, gy], or ``(K, 4)``
-    with the layer when `layer_idx` is given."""
+    """Cells as SPAN rows (#815 form): ``(K, 3)`` [gx, gy_lo, gy_hi], or
+    ``(K, 4)`` with the layer when `layer_idx` is given.
+
+    Each column's consecutive cells are ONE row, so a map stamps exactly the
+    cells it was given (the same multiset: a repeated cell stays its own row)
+    in about a hundredth of the rows a one-cell-per-row form takes -- a board
+    whose copper art covers most of its area is tens of millions of interior
+    cells at a fine grid."""
+    gx = np.asarray(gx, dtype=np.int32)
+    gy = np.asarray(gy, dtype=np.int32)
+    if len(gx):
+        order = np.lexsort((gy, gx))
+        gx, gy = gx[order], gy[order]
+        brk = np.flatnonzero((np.diff(gx) != 0) | (np.diff(gy) != 1)) + 1
+        lo = np.concatenate(([0], brk))
+        hi = np.concatenate((brk, [len(gx)])) - 1
+        gx, ylo, yhi = gx[lo], gy[lo], gy[hi]
+    else:
+        ylo = yhi = gy
+    return _interior_run_rows(np.column_stack([gx, ylo, yhi]).astype(np.int32),
+                              layer_idx)
+
+
+def _interior_run_rows(runs, layer_idx=None):
+    """``runs`` ((K, 3) [gx, gy_lo, gy_hi]) as a fresh contiguous span array
+    (never the memo's own), with the layer column appended when `layer_idx`
+    is given."""
     if layer_idx is None:
-        return np.ascontiguousarray(np.column_stack([gx, gy, gy]).astype(np.int32))
-    return np.ascontiguousarray(np.column_stack(
-        [gx, gy, gy, np.full(len(gx), layer_idx, dtype=np.int32)]).astype(np.int32))
+        return np.array(runs, dtype=np.int32, order='C', copy=True)
+    out = np.empty((len(runs), 4), dtype=np.int32)
+    out[:, :3] = runs
+    out[:, 3] = layer_idx
+    return out
+
+
+# Interior runs of board-level filled graphics, memoized: a shape with no
+# owning footprint has nothing to subtract, so its interior is a pure function
+# of (ring, grid step, clip box), and every obstacle build of a run re-derives
+# the same answer otherwise (a pad array of 7,564 filled shapes is ~10 s of
+# rasterizing per build at 0.05 mm, and a route step builds dozens of maps).
+# Shapes a footprint owns are computed every time (their pads are subtracted).
+_INTERIOR_RUNS: "OrderedDict[tuple, np.ndarray]" = OrderedDict()
+_INTERIOR_RUNS_ROWS = 0
+_INTERIOR_RUNS_MAX_ROWS = 8_000_000      # ~96 MB of int32 runs
+
+
+def filled_graphic_interior_runs(pcb_data, coord: GridCoord, shape, clip_bounds=None,
+                                 layer_idx=None):
+    """`filled_graphic_interior_cells` as span rows (`filled_graphic_interior_spans`).
+    Empty when the shape covers no cell centre."""
+    global _INTERIOR_RUNS_ROWS
+    key = None
+    if not shape.owner_ref:
+        key = (shape.ring, coord.grid_step,
+               tuple(clip_bounds) if clip_bounds is not None else None)
+        runs = _INTERIOR_RUNS.get(key)
+        if runs is not None:
+            _INTERIOR_RUNS.move_to_end(key)
+            return _interior_run_rows(runs, layer_idx)
+    box = _filled_graphic_interior_box(pcb_data, coord, shape, clip_bounds)
+    runs = (_box_column_runs(*box) if box is not None
+            else np.empty((0, 3), dtype=np.int32))
+    if key is not None:
+        runs.setflags(write=False)
+        _INTERIOR_RUNS[key] = runs
+        _INTERIOR_RUNS_ROWS += len(runs)
+        while _INTERIOR_RUNS_ROWS > _INTERIOR_RUNS_MAX_ROWS and len(_INTERIOR_RUNS) > 1:
+            _INTERIOR_RUNS_ROWS -= len(_INTERIOR_RUNS.popitem(last=False)[1])
+    return _interior_run_rows(runs, layer_idx)
 
 
 def _polygon_grid_cells(points_mm, coord: GridCoord):
@@ -3524,15 +3664,14 @@ def add_net_stubs_as_obstacles(obstacles: GridObstacleMap, pcb_data: PCBData,
         from check_drc import filled_graphic_shapes
         _shapes = [_sh for _sh in filled_graphic_shapes(pcb_data) if _sh.net_id == net_id]
     for _sh in _shapes:
-        _gx, _gy = filled_graphic_interior_cells(
+        _runs = filled_graphic_interior_runs(
             pcb_data, coord, _sh, getattr(pcb_data.board_info, 'board_bounds', None))
-        if not len(_gx):
+        if not len(_runs):
             continue
         _li = layer_map.get(_sh.layer)
         if _li is not None:
-            obstacles.add_blocked_cell_spans_batch(
-                filled_graphic_interior_spans(_gx, _gy, _li))
-        obstacles.add_blocked_via_spans_batch(filled_graphic_interior_spans(_gx, _gy))
+            obstacles.add_blocked_cell_spans_batch(_interior_run_rows(_runs, _li))
+        obstacles.add_blocked_via_spans_batch(_runs)
     # #1226: a net searched at its own via size reads only its rung, so this
     # copper must be there too, at that rung's via. These per-net adds build
     # the maps routing_context.build_single_ended_obstacles returns; without
@@ -5249,7 +5388,79 @@ def _pad_dist_le_batch(xs, ys, pad, tol):
     return dist <= tol
 
 
+_TIE_CORRIDOR_MEMO: "OrderedDict[tuple, dict]" = OrderedDict()
+
+
+def _tie_corridor_key(pcb_data, config, coord):
+    """Everything `_compute_net_tie_corridors_impl` reads, or None when it
+    raises before reading it: per tie group member pad with a partner, in
+    the order the build visits them, the pad (identity and geometry), its
+    net and track half width, and each partner's identity, geometry, net
+    and pad-override clearance; plus the clearance and the grid step."""
+    rows = []
+    for fp in pcb_data.footprints.values():
+        if not getattr(fp, 'net_tie_groups', None):
+            continue
+        by_num = {}
+        for p in fp.pads:
+            by_num.setdefault(p.pad_number, []).append(p)
+        for group in fp.net_tie_groups:
+            members = [p for num in group for p in by_num.get(num, [])]
+            for own in members:
+                if own.net_id == 0:
+                    continue
+                partners = [p for p in members if p.net_id not in (0, own.net_id)]
+                if not partners:
+                    continue
+                half_w = (config.get_net_track_width(own.net_id, config.layers[0]) / 2
+                          if hasattr(config, 'get_net_track_width')
+                          else config.track_width / 2)
+                prow = []
+                for partner in partners:
+                    try:
+                        pcl = config.pad_override_clearance(
+                            config.obstacle_clearance(partner.net_id), partner)
+                    except Exception:                         # noqa: BLE001
+                        pcl = config.clearance
+                    prow.append((id(partner), _tie_pad_key(partner), partner.shape,
+                                 partner.rect_rotation, partner.net_id, pcl))
+                rows.append((id(own), _tie_pad_key(own), own.shape, own.rect_rotation,
+                             own.net_id, half_w, tuple(prow)))
+    return (tuple(rows), config.clearance, coord.grid_step)
+
+
 def _compute_net_tie_corridors(pcb_data, config, coord):
+    """`_compute_net_tie_corridors_impl`, memoised on everything it reads
+    (`_tie_corridor_key`): a rescue run rebuilds its maps hundreds of times
+    with the same tie pads and rules, and each rebuild re-measured every
+    corridor (160 s of a 600 s route step on a board with custom-pad net
+    ties). The result is read, never edited, by the base build. Each net's
+    cells are held as the sorted packed keys `_assemble_net_tie_lifts` reads
+    them as ((gx << 32) + gy): a set of tuples per entry was most of the
+    memo's memory."""
+    try:
+        key = _tie_corridor_key(pcb_data, config, coord)
+    except Exception:                                          # noqa: BLE001
+        return _compute_net_tie_corridors_impl(pcb_data, config, coord)
+    hit = _TIE_CORRIDOR_MEMO.get(key)
+    if hit is not None:
+        _TIE_CORRIDOR_MEMO.move_to_end(key)
+        return hit
+    out = {n: dict(e, cells=_pack_tie_cells(e['cells']))
+           for n, e in _compute_net_tie_corridors_impl(pcb_data, config, coord).items()}
+    _TIE_CORRIDOR_MEMO[key] = out
+    while len(_TIE_CORRIDOR_MEMO) > 64:
+        _TIE_CORRIDOR_MEMO.popitem(last=False)
+    return out
+
+
+def _pack_tie_cells(cells):
+    """A corridor's (gx, gy) cells as sorted packed int64 keys."""
+    return np.sort(np.fromiter(((gx << 32) + gy for gx, gy in cells),
+                               dtype=np.int64, count=len(cells)))
+
+
+def _compute_net_tie_corridors_impl(pcb_data, config, coord):
     """Per tied net: the (gx, gy) cells where KiCad's net-tie exemption lets
     that net's copper pass its PARTNER copper, plus the partner pad/net ids
     whose stamps the corridor may lift.
@@ -5424,9 +5635,10 @@ def _assemble_net_tie_lifts(corridors, recorded, layer_map):
         return lifts
     for net_id, entry in corridors.items():
         cells = entry['cells']
-        # Item 13: packed-int membership instead of a tuple-set probe per row.
-        packed_cells = np.sort(np.fromiter(
-            ((gx << 32) + gy for gx, gy in cells), dtype=np.int64, count=len(cells)))
+        # Item 13: packed-int membership instead of a tuple-set probe per row
+        # (the memo hands the cells over packed already).
+        packed_cells = (cells if isinstance(cells, np.ndarray)
+                        else _pack_tie_cells(cells))
         for kind, key, arr in recorded:
             if kind == 'pad' and key not in entry['partner_pad_ids']:
                 continue

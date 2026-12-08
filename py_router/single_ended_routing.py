@@ -5,6 +5,7 @@ Routes individual nets using A* pathfinding on a grid obstacle map.
 """
 from __future__ import annotations
 
+from lane_price import lane_terms
 import env_knobs
 import itertools
 import math
@@ -18,7 +19,7 @@ from routing_defaults import PAD_ENTRY_NECK_MM
 
 from dataclasses import replace
 from kicad_parser import (PCBData, Segment, Via, pad_is_plated_through,
-                          plated_drill_exposed, flush_drill_peg)
+                          plated_drill_exposed, flush_drill_peg, segment_layer_edits)
 from routing_config import GridRouteConfig, GridCoord
 from via_span import via_layer_pair, via_kind
 from routing_utils import build_layer_map, pad_rect_halfspan
@@ -67,6 +68,11 @@ def _unblock_debug() -> bool:
 # margin) so routing stays byte-for-byte identical.
 _FOREIGN_PAD_WINDOW = 5.0  # mm
 _LAYER_OF = attrgetter('layer')
+_GRAPHIC_OF = attrgetter('graphic')
+_NET_OF = attrgetter('net_id')
+_SEG_NUM_FIELDS = (attrgetter('start_x'), attrgetter('start_y'),
+                   attrgetter('end_x'), attrgetter('end_y'))
+_WIDTH_OF = attrgetter('width')
 # The sample-by-foreign sweeps below (_seg_foreign_pad_dist,
 # _seg_foreign_seg_dist) run in ROW CHUNKS so that no matrix exceeds this
 # many elements (512 KB of float64). Every element is computed from its own
@@ -724,7 +730,7 @@ def _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
     return min(best, best_custom)
 
 
-def _foreign_seg_arrays(pcb_data, layer):
+def _foreign_seg_arrays(pcb_data, layer, net_id=None):
     """Cached per-layer numpy arrays (net_id, x1, y1, x2, y2, half_width) for every
     routed SEGMENT on `layer`, plus every VIA folded in as a degenerate (zero-length)
     segment of half_width = via radius. Unlike pads, copper changes as nets route, so
@@ -745,12 +751,17 @@ def _foreign_seg_arrays(pcb_data, layer):
     # the fields the arrays are BUILT from, so an in-place edit moves the
     # signature.
     segs, vias = pcb_data.segments, pcb_data.vias
-    tail = segs[-1] if segs else None
-    vtail = vias[-1] if vias else None
-    sig = (len(segs), len(vias), id(segs), id(vias),
-           (tail.start_x, tail.start_y, tail.end_x, tail.end_y,
-            tail.layer, tail.width, tail.net_id) if tail is not None else None,
-           (vtail.x, vtail.y, vtail.size, vtail.net_id) if vtail is not None else None)
+    cache = getattr(pcb_data, '_foreign_seg_arr_cache', None)
+    # A pass that edits only one net's copper may pin the cache to that net
+    # (`_foreign_seg_arr_pin`, smooth_octolinear_chains): for a query about
+    # that net its arrays are
+    # still exact -- the net's own rows are the ones every query masks out,
+    # and nothing else moved -- so they serve without a check or a rebuild.
+    if (net_id is not None and cache is not None
+            and getattr(pcb_data, '_foreign_seg_arr_pin', None) == net_id):
+        sig = cache[0]
+    else:
+        sig = _foreign_seg_base_sig(pcb_data)
     # The whole-list digest below is O(segments) per call. A caller that
     # never edits copper in place and DROPS the cache itself at every
     # splice (smooth_octolinear_chains: `_foreign_seg_arr_cache = None`
@@ -760,13 +771,18 @@ def _foreign_seg_arrays(pcb_data, layer):
     # that was never stale (2026-09-06). The identity of the list, its
     # length and its tail are still checked. Unset (the default), every
     # call pays the #803 digest as before.
-    if not getattr(pcb_data, '_foreign_seg_arr_trust', False):
-        # attrgetter builds the same tuple as a generator over sg.layer at C
-        # speed -- this digest runs on every call (2026-10-08: 227 us of a
-        # 746 us query on an 8.9k-segment board).
-        sig = sig + (sum(map(id, segs)), sum(map(id, vias)),
-                     hash(tuple(map(_LAYER_OF, segs))))
-    cache = getattr(pcb_data, '_foreign_seg_arr_cache', None)
+    # Inside a `fixed_copper` scope the digest was taken once, at its entry,
+    # and the copper has not changed since: the cache built or checked there
+    # is current while the cheap part above still matches it.
+    if cache is not None and sig is cache[0]:
+        pass                                    # pinned (above)
+    elif getattr(pcb_data, '_foreign_seg_arr_trust', False):
+        pass
+    elif (cache is not None and getattr(pcb_data, '_foreign_seg_arr_fixed', None) == sig
+          and cache[0][:len(sig)] == sig):
+        sig = cache[0]
+    else:
+        sig = sig + _foreign_seg_digest(segs, vias)
     if cache is None or cache[0] != sig:
         cache = (sig, {})
         pcb_data._foreign_seg_arr_cache = cache
@@ -781,6 +797,10 @@ def _foreign_seg_arrays(pcb_data, layer):
         # smoothing pass). The rows of a layer are its segments in list
         # order, then every via, exactly as before.
         snap = per_layer.get('_all')
+        if snap is None:
+            snap = _copper_snapshot(pcb_data)
+            if snap is not None:
+                per_layer['_all'] = snap
         if snap is None:
             segs = pcb_data.segments
             lay = np.asarray([s.layer for s in segs], dtype=object)
@@ -838,6 +858,142 @@ def _foreign_seg_arrays(pcb_data, layer):
                                       np.minimum(_ay, _by) - _hw,
                                       np.maximum(_ay, _by) + _hw)
     return arr
+
+
+def _foreign_seg_base_sig(pcb_data):
+    """The cheap part of _foreign_seg_arrays' cache key: the copper lists'
+    identity and lengths, and their last items' geometry."""
+    segs, vias = pcb_data.segments, pcb_data.vias
+    tail = segs[-1] if segs else None
+    vtail = vias[-1] if vias else None
+    return (len(segs), len(vias), id(segs), id(vias),
+            (tail.start_x, tail.start_y, tail.end_x, tail.end_y,
+             tail.layer, tail.width, tail.net_id) if tail is not None else None,
+            (vtail.x, vtail.y, vtail.size, vtail.net_id) if vtail is not None else None)
+
+
+def _foreign_seg_digest(segs, vias):
+    """The O(copper) part (#803): which items, and how many in-place layer
+    rewrites the board's segments have had. A layer rewritten in place keeps
+    every list, length, tail and id, which is why #803 added this part; the
+    rewrites now announce themselves (kicad_parser.note_segment_layer_edit),
+    so the count stands for the hash of every segment's layer it replaces
+    (6.5 ms a check on a 100k-segment board, ~5,400 checks a route step)."""
+    return (sum(map(id, segs)), sum(map(id, vias)), segment_layer_edits())
+
+
+def _seg_columns(seq):
+    """(layer, net, x1, y1, x2, y2, half_width) arrays of the segments `seq`,
+    each read at C speed: the values the per-item comprehensions read, the
+    half width `(w if w > 0 else 0.0) / 2.0` as the same float operations."""
+    n = len(seq)
+    lay = np.fromiter(map(_LAYER_OF, seq), dtype=object, count=n)
+    nid = np.fromiter(map(_NET_OF, seq), dtype=np.int64, count=n)
+    ax, ay, bx, by = (np.fromiter(map(f, seq), dtype=float, count=n)
+                      for f in _SEG_NUM_FIELDS)
+    w = np.fromiter(map(_WIDTH_OF, seq), dtype=float, count=n)
+    return lay, nid, ax, ay, bx, by, np.where(w > 0, w, 0.0) / 2.0
+
+
+def _copper_snapshot(pcb_data):
+    """_foreign_seg_arrays' whole-board snapshot, the copper ART read once.
+
+    Copper art is input no pass edits (#337; `_net_stub_ends_key` relies on
+    the same), so its rows are a function of which art objects the list holds,
+    in order: they are kept on pcb_data (`_foreign_art_cols_cache`, keyed on the art's
+    ids, holding the objects so no id is reused under it) and only the routed
+    segments are read per rebuild. On a board whose 89k art segments stand
+    beside 11k routed ones a rebuild read 100k segments seven times per copper
+    change. The rows come out in list order, as before. None when a segment
+    lacks a field (the caller then builds the snapshot per item)."""
+    segs = pcb_data.segments
+    n = len(segs)
+    try:
+        gflag = np.fromiter(map(_GRAPHIC_OF, segs), dtype=bool, count=n)
+        art = list(itertools.compress(segs, gflag))
+        art_ids = tuple(map(id, art))
+        memo = getattr(pcb_data, '_foreign_art_cols_cache', None)
+        if memo is None or memo[0] != art_ids:
+            art_k = {i: k for k, i in enumerate(art_ids)}
+            memo = (art_ids, tuple(art), _seg_columns(art), sum(art_ids),
+                    art_k if len(art_k) == len(art_ids) else None)
+            pcb_data._foreign_art_cols_cache = memo
+        rcols = _seg_columns(list(itertools.compress(segs, ~gflag)))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    cols = []
+    for a, r in zip(memo[2], rcols):
+        out = np.empty(n, dtype=a.dtype)
+        out[gflag] = a
+        out[~gflag] = r
+        cols.append(out)
+    lay, s_nid, s_ax, s_ay, s_bx, s_by, s_hw = cols
+    vias = pcb_data.vias
+    v_nid = np.asarray([v.net_id for v in vias], dtype=np.int64)
+    v_x = np.asarray([v.x for v in vias], dtype=float)
+    v_y = np.asarray([v.y for v in vias], dtype=float)
+    v_hw = np.asarray([(v.size if getattr(v, 'size', 0) and v.size > 0 else 0.0) / 2.0
+                       for v in vias], dtype=float)
+    # #908's own-copper lift rows, as the per-item build finds them: the art
+    # positions in list order whose own-pad lift is non-empty.
+    g_lift = []
+    gpos = np.flatnonzero(gflag)
+    if len(gpos):
+        _own_pad_nets = _cached_own_pad_nets(
+            pcb_data, (id(segs), id(getattr(pcb_data, 'footprints', None)),
+                       len(gpos), memo[3]))
+        art_k = memo[4]
+        if art_k is None:       # an art object listed twice: walk it per item
+            for i in gpos.tolist():
+                _lift = _own_pad_nets.get(id(segs[i]))
+                if _lift:
+                    g_lift.append((i, _lift))
+        else:
+            hits = sorted((art_k[i_], lift) for i_, lift in _own_pad_nets.items()
+                          if lift and i_ in art_k)
+            g_lift = [(int(gpos[k]), lift) for k, lift in hits]
+    return (lay, s_nid, s_ax, s_ay, s_bx, s_by, s_hw, v_nid, v_x, v_y, v_hw, g_lift)
+
+
+@contextmanager
+def fixed_copper(pcb_data):
+    """A stretch of code that QUERIES the copper and never edits it: the
+    foreign-segment cache's digest is taken once, here, instead of on every
+    query. On a 104k-segment board 63k queries spent 590 s of a route step
+    re-taking it, between edits that never came. The cheap part of the key
+    (the lists, their lengths and tails) is still compared on every query,
+    and any mismatch there falls back to the full check. Nests."""
+    if getattr(pcb_data, '_foreign_seg_arr_fixed', None) is not None:
+        yield
+        return
+    base = _foreign_seg_base_sig(pcb_data)
+    full = base + _foreign_seg_digest(pcb_data.segments, pcb_data.vias)
+    cache = getattr(pcb_data, '_foreign_seg_arr_cache', None)
+    if cache is None or cache[0] != full:
+        pcb_data._foreign_seg_arr_cache = (full, {})
+    pcb_data._foreign_seg_arr_fixed = base
+    try:
+        yield
+    finally:
+        pcb_data._foreign_seg_arr_fixed = None
+
+
+def _queries_copper(fn):
+    """Run FN, which reads the copper and never edits it, in a `fixed_copper`
+    scope on its `pcb_data` argument."""
+    import functools
+    import inspect
+    pos = list(inspect.signature(fn).parameters).index('pcb_data')
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        pcb = kwargs.get('pcb_data') if 'pcb_data' in kwargs else (
+            args[pos] if pos < len(args) else None)
+        if pcb is None:
+            return fn(*args, **kwargs)
+        with fixed_copper(pcb):
+            return fn(*args, **kwargs)
+    return wrapper
 
 
 def _cached_own_pad_nets(pcb_data, sig):
@@ -1010,7 +1166,7 @@ def _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
     `own_type` item ('track', or 'via' for a via probed as a zero-length
     segment). A pass that MOVES copper must pass it, or it can lay copper
     inside a rule the router held (a 0.6 mm HV-to-HV rule smoothed to 0.2)."""
-    nid, fax, fay, fbx, fby, fhw = _foreign_seg_arrays(pcb_data, layer)
+    nid, fax, fay, fbx, fby, fhw = _foreign_seg_arrays(pcb_data, layer, net_id)
     if nid.size == 0:
         return 1e9
     n = max(2, int(math.hypot(x2 - x1, y2 - y1) / 0.02) + 1)
@@ -1365,6 +1521,7 @@ def _pair_floor(config, net_id, layer=None):
     return own, (getattr(config, 'net_clearances', None) or None)
 
 
+@_queries_copper
 def _unblock_via_refit(pcb_data, net_id, x, y, rec, config):
     """Re-validate a registered #189 unblock via against CURRENT copper (#339).
 
@@ -1605,6 +1762,7 @@ def _touches_terminal(s, term_pts):
     return False
 
 
+@_queries_copper
 def _terminal_room(s, term_pts, pcb_data, net_id, config):
     """The room terminal segment `s` has, for `_neck_terminal_grazes` and the
     forced-link graze test: ``(own_l, d, edge_room, sense_d)``.
@@ -1651,6 +1809,7 @@ def _terminal_room(s, term_pts, pcb_data, net_id, config):
     return own_l, d, d_edge - edge_clr, sense_d
 
 
+@_queries_copper
 def _terminal_short_by(s, term_pts, pcb_data, net_id, config):
     """(short_by, own_l, d, edge_room, sense_d) of terminal segment `s`, the
     worst over the pieces it ships as (#1843: a track that leaves a tightened
@@ -1673,6 +1832,7 @@ def _terminal_short_by(s, term_pts, pcb_data, net_id, config):
     return worst
 
 
+@_queries_copper
 def terminal_graze(segments, term_pts, pcb_data, net_id, config):
     """The worst clearance graze a route's terminal copper still has, AFTER
     its neck: ``(short_by mm, segment)``, or None when every terminal segment
@@ -1695,6 +1855,7 @@ def terminal_graze(segments, term_pts, pcb_data, net_id, config):
     return worst
 
 
+@_queries_copper
 def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=None,
                           area_neck=True):
     """Neck a TERMINAL-connection segment that grazes foreign copper, down to `floor`.
@@ -1975,32 +2136,37 @@ def _identify_blocking_obstacles(
         # directly, not through _cached_own_pad_nets: that memo keys on
         # _foreign_seg_arr_cache, which the octolinear post-passes set to
         # None, and this memo already caches the answer per copper epoch.
-        try:
-            from check_drc import graphic_own_pad_nets
-            own_pad = graphic_own_pad_nets(pcb_data)
-        except Exception:
-            own_pad = {}
-        seg_rows = []
-        seg_lifts = {}
-        for seg in pcb_data.segments:
-            li = layer_map.get(seg.layer)
-            if li is None:
-                continue
-            gx1, gy1 = coord.to_grid(seg.start_x, seg.start_y)
-            gx2, gy2 = coord.to_grid(seg.end_x, seg.end_y)
-            lift = own_pad.get(id(seg))
-            if lift:
-                seg_lifts[len(seg_rows)] = lift
-            seg_rows.append((gx1, gy1, gx2, gy2, li, seg.net_id))
-        segs_all = (np.asarray(seg_rows, dtype=np.int64) if seg_rows
-                    else np.empty((0, 6), dtype=np.int64))
-
-        via_rows = []
-        for via in pcb_data.vias:
-            gx, gy = coord.to_grid(via.x, via.y)
-            via_rows.append((gx, gy, via.net_id))
-        vias_all = (np.asarray(via_rows, dtype=np.int64) if via_rows
-                    else np.empty((0, 3), dtype=np.int64))
+        # The board's segments and vias in list order, as the foreign-copper
+        # cache's whole-board snapshot holds them (coordinates, net ids, and
+        # the graphic rows the obstacle map lifts with the nets they are
+        # lifted for, from the same graphic_own_pad_nets), rounded onto the
+        # grid as GridCoord.to_grid rounds: np.rint of the same product is
+        # Python's round, half to even. A rebuild per copper epoch walked
+        # every segment in Python, two to_grid calls each.
+        if config.layers:
+            _foreign_seg_arrays(pcb_data, config.layers[0])
+        snap = (pcb_data._foreign_seg_arr_cache[1].get('_all')
+                if config.layers and getattr(pcb_data, '_foreign_seg_arr_cache', None) else None)
+        inv = coord.inv_step
+        if snap is not None:
+            lay, s_nid, s_ax, s_ay, s_bx, s_by, _hw, v_nid, v_x, v_y, _vhw, g_lift = snap
+            li = np.fromiter((layer_map.get(l, -1) for l in lay), dtype=np.int64, count=len(lay))
+            keep = li >= 0
+            segs_all = np.stack([np.rint(s_ax[keep] * inv), np.rint(s_ay[keep] * inv),
+                                 np.rint(s_bx[keep] * inv), np.rint(s_by[keep] * inv),
+                                 li[keep], s_nid[keep]], axis=1).astype(np.int64) \
+                if keep.any() else np.empty((0, 6), dtype=np.int64)
+            row_of = np.cumsum(keep) - 1
+            seg_lifts = {int(row_of[i]): lift for i, lift in g_lift if keep[i]}
+            vias_all = (np.stack([np.rint(v_x * inv), np.rint(v_y * inv), v_nid],
+                                 axis=1).astype(np.int64) if len(v_x)
+                        else np.empty((0, 3), dtype=np.int64))
+        else:                       # no routing layer: vias only, as before
+            segs_all = np.empty((0, 6), dtype=np.int64)
+            seg_lifts = {}
+            via_rows = [(*coord.to_grid(via.x, via.y), via.net_id) for via in pcb_data.vias]
+            vias_all = (np.asarray(via_rows, dtype=np.int64) if via_rows
+                        else np.empty((0, 3), dtype=np.int64))
 
         pad_rows = []
         for ref, footprint in pcb_data.footprints.items():
@@ -2853,7 +3019,7 @@ def island_launch_rows(pcb_data: PCBData, net_id: int, end, other,
 
 def route_oracle_links(pcb_data: PCBData, net_id: int, config: GridRouteConfig,
                        obstacles: GridObstacleMap, links,
-                       attraction_path=None) -> Optional[dict]:
+                       lane_path=None) -> Optional[dict]:
     """Route the plane-finalize oracle's EXACT remaining links (#572, fix
     direction 2). `links` are remaining_links-shaped endpoint pairs
     ((ax, ay, layer, kind), (bx, by, layer, kind)) whose coordinates are
@@ -2913,7 +3079,7 @@ def route_oracle_links(pcb_data: PCBData, net_id: int, config: GridRouteConfig,
         rows_b = [(gbx, gby, layer_idx[l], bx, by) for l in lbs]
         result = route_net_with_obstacles(
             pcb_data, net_id, config, obstacles,
-            attraction_path=attraction_path,
+            lane_path=lane_path,
             sources_override=rows_a, targets_override=rows_b)
         # The anchors' cells are obstacle-exempt, so the copper between them
         # can land inside the clearance of foreign copper beside the gap --
@@ -2941,7 +3107,7 @@ def route_oracle_links(pcb_data: PCBData, net_id: int, config: GridRouteConfig,
             if isl_a or isl_b:
                 result = route_net_with_obstacles(
                     pcb_data, net_id, config, obstacles,
-                    attraction_path=attraction_path,
+                    lane_path=lane_path,
                     sources_override=isl_a or rows_a,
                     targets_override=isl_b or rows_b)
                 graze = _forced_link_graze(result, (ax, ay), (bx, by),
@@ -3035,7 +3201,7 @@ def route_net_with_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteCo
         # on a whole-board route only: a scoped one (a rescue's window or
         # gap, `bounds` / the endpoint overrides) sees part of the copper,
         # and would read a pour the rest of the board touches as untouched
-        _scope = dict(zip(('attraction_path', 'reverse_direction', 'bounds',
+        _scope = dict(zip(('lane_path', 'reverse_direction', 'bounds',
                            'sources_override', 'targets_override'), args))
         _scope.update(kwargs)
         _whole = all(_scope.get(k) is None for k in
@@ -3056,7 +3222,7 @@ def route_net_with_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteCo
 
 def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridRouteConfig,
                               obstacles: GridObstacleMap,
-                              attraction_path: Optional[List[Tuple[int, int, int]]] = None,
+                              lane_path: Optional[List[Tuple[int, int, int]]] = None,
                               reverse_direction: bool = False,
                               bounds: Optional[Tuple[int, int, int, int]] = None,
                               sources_override: Optional[List[Tuple]] = None,
@@ -3068,7 +3234,7 @@ def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridR
         net_id: Net ID to route
         config: Routing configuration
         obstacles: Pre-built obstacle map
-        attraction_path: Optional path to attract to (for bus routing).
+        lane_path: Optional path to attract to (for bus routing).
                         List of (gx, gy, layer) tuples from a previously routed neighbor.
         reverse_direction: If True, swap sources and targets (route from targets to sources).
                           Used for bus routing when the clique was formed by targets.
@@ -3241,24 +3407,8 @@ def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridR
         if tgt_in_bga: zones.append("tgt:bga")
         print(f"  proximity_heuristic_cost={prox_h_cost} zones=[{', '.join(zones) if zones else 'none'}]")
 
-    # Calculate bus attraction parameters
-    bus_attraction_radius_grid = coord.to_grid_dist(config.bus_attraction_radius) if config.bus_attraction_radius > 0 else 0
-    bus_attraction_bonus = config.scaled_cell_units(config.bus_attraction_bonus) if config.bus_attraction_bonus > 0 else 0
-
-    # Cross-layer fraction of the bus attraction bonus (#296 R9 phase B):
-    # keeps a planned corridor guiding a member across via transitions.
-    # Experimental default 35% when bus routing is on; override with
-    # KICAD_BUS_XLAYER_PCT (0 = legacy same-layer-only attraction).
-    bus_xlayer_pct = 0
-    # #589 owner attraction: plan corridors change layers (~1 via/net in a
-    # negotiated plan), so cross-layer pull must arm for plan-attracted
-    # nets too, not only bus members.
-    if bus_attraction_bonus > 0 and (getattr(config, 'bus_enabled', False)
-                                     or env_knobs.GLOBAL_PLAN.get('attract')):
-        try:
-            bus_xlayer_pct = env_knobs.BUS_XLAYER_PCT
-        except ValueError:
-            bus_xlayer_pct = 35
+    # The net's lane (a bus member's corridor, a plan's way for it): what leaving it costs (lane_price)
+    lane_free_grid, lane_ramp_grid, lane_prices = lane_terms(config, net_id, lane_path)
 
     router = GridRouter(via_cost=config.via_cost_units(), h_weight=config.heuristic_weight,
                         turn_cost=config.turn_cost, via_proximity_cost=config.via_proximity_cost_int(),
@@ -3268,17 +3418,14 @@ def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridR
                         proximity_heuristic_cost=prox_h_cost,
                         layer_direction_preferences=config.get_layer_direction_preferences(),
                         direction_preference_cost=config.direction_preference_cost,
-                        attraction_radius=bus_attraction_radius_grid,
-                        attraction_bonus=bus_attraction_bonus,
-                        attraction_cross_layer_pct=bus_xlayer_pct,
-                        attraction_potential=env_knobs.GLOBAL_PLAN.get('attract_potential', 0))
+                        lane_free=lane_free_grid, lane_ramp=lane_ramp_grid, lane_prices=lane_prices)
 
     # Set attraction path for bus routing (if provided)
-    if attraction_path:
-        router.set_attraction_path(attraction_path)
+    if lane_path:
+        router.set_lane_path(lane_path)
         if config.verbose:
-            layers_in_path = set(p[2] for p in attraction_path)
-            print(f"    Bus attraction: {len(attraction_path)} path points, layers={layers_in_path}, radius={bus_attraction_radius_grid} grid, bonus={bus_attraction_bonus}")
+            layers_in_path = set(p[2] for p in lane_path)
+            print(f"    Lane: {len(lane_path)} points, layers={layers_in_path}, free {lane_free_grid} + ramp {lane_ramp_grid} grid, prices {lane_prices}")
 
     # Per-layer fractional track margins (#156): the net's extra half-width --
     # power override OR impedance layer width -- over what the obstacle stamps
@@ -5402,6 +5549,7 @@ def _with_tap_copper(result, taps):
     return result
 
 
+@_queries_copper
 def _pour_launch_region_cells(pcb_data, net_id, pad_info, pad_components,
                               layer_names, coord, island_cells, config):
     """#544/#562 POUR-LAUNCH ladder v3: per-REGION fill launch cells.
@@ -5603,6 +5751,7 @@ def _pour_launch_region_cells(pcb_data, net_id, pad_info, pad_components,
     return out
 
 
+@_queries_copper
 def _pour_launch_pair_anchors(pcb_data, net_id, sources, targets,
                               layer_names, coord, config, bounds=None):
     """#544: fill anchors for the 2-group endpoint path.
@@ -5767,7 +5916,7 @@ def _pour_launch_pair_anchors(pcb_data, net_id, sources, targets,
 
 
 def _select_multipoint_main_edge(pcb_data, pad_info, pad_components,
-                                 mst_edges, attraction_path):
+                                 mst_edges, lane_path):
     """Pick which MST edge Phase 1 routes NOW; the rest defer to Phase 3.
 
     Phase 3 runs after every other net's main route, so the deferred
@@ -5795,9 +5944,9 @@ def _select_multipoint_main_edge(pcb_data, pad_info, pad_components,
     def comp(i):
         return pad_components.get(i, i)
 
-    if attraction_path and env_knobs.BUS_MULTIPOINT_SPAN:
-        p0 = attraction_path[0]
-        p1 = attraction_path[-1]
+    if lane_path and env_knobs.BUS_MULTIPOINT_SPAN:
+        p0 = lane_path[0]
+        p1 = lane_path[-1]
         # Best cross-component terminal pair bridging the corridor's ends
         # (orientation-free score, grid Manhattan like the MST itself).
         best = None
@@ -5955,7 +6104,7 @@ def _route_multipoint_main_impl(
     config: GridRouteConfig,
     obstacles: 'GridObstacleMap',
     pad_info: List[Tuple],
-    attraction_path: Optional[List[Tuple[int, int, int]]] = None,
+    lane_path: Optional[List[Tuple[int, int, int]]] = None,
     state=None,
     _stub_switch_round: bool = False,
     _deferred_main_edges: frozenset = frozenset(),
@@ -5976,7 +6125,7 @@ def _route_multipoint_main_impl(
         config: Grid routing configuration
         obstacles: Pre-built obstacle map
         pad_info: List of (gx, gy, layer_idx, orig_x, orig_y, pad) from get_multipoint_net_pads()
-        attraction_path: Optional bus-corridor centerline (grid coords). The
+        lane_path: Optional bus-corridor centerline (grid coords). The
             main edge is chosen to SPAN it (see _select_multipoint_main_edge)
             and the router attracts toward it, exactly as in
             route_net_with_obstacles -- multipoint bus members used to route
@@ -6154,7 +6303,7 @@ def _route_multipoint_main_impl(
     _edges_before = list(mst_edges)
     mst_edges = _select_multipoint_main_edge(pcb_data, pad_info,
                                              pad_components, mst_edges,
-                                             attraction_path)
+                                             lane_path)
     # A main edge whose terminal copper overlapped foreign copper on an earlier
     # pass goes to the back, not away: Phase 1 tries the next edge first and
     # Phase 3 still routes this one as a tap.
@@ -6168,7 +6317,7 @@ def _route_multipoint_main_impl(
     if mst_edges and _edges_before and mst_edges[0] != _edges_before[0]:
         _sel_note = {'mode': ('terminal-gate-deferred'
                               if mst_edges[0] != _selected_front
-                              else 'corridor-span' if attraction_path
+                              else 'corridor-span' if lane_path
                               else 'dense-first'),
                      'main_edge': list(mst_edges[0][:2]),
                      'displaced_longest': list(_edges_before[0][:2])}
@@ -6223,21 +6372,8 @@ def _route_multipoint_main_impl(
         if tgt_in_bga: zones.append("tgt:bga")
         print(f"  proximity_heuristic_cost={prox_h_cost} zones=[{', '.join(zones) if zones else 'none'}]")
 
-    # Bus attraction parameters -- same math as route_net_with_obstacles
-    # (multipoint members' mains used to skip this entirely, so a bus net
-    # whose topology was multipoint routed its trunk OFF the corridor).
-    bus_attraction_radius_grid = coord.to_grid_dist(config.bus_attraction_radius) if config.bus_attraction_radius > 0 else 0
-    bus_attraction_bonus = config.scaled_cell_units(config.bus_attraction_bonus) if config.bus_attraction_bonus > 0 else 0
-    bus_xlayer_pct = 0
-    # #589 owner attraction: plan corridors change layers (~1 via/net in a
-    # negotiated plan), so cross-layer pull must arm for plan-attracted
-    # nets too, not only bus members.
-    if bus_attraction_bonus > 0 and (getattr(config, 'bus_enabled', False)
-                                     or env_knobs.GLOBAL_PLAN.get('attract')):
-        try:
-            bus_xlayer_pct = env_knobs.BUS_XLAYER_PCT
-        except ValueError:
-            bus_xlayer_pct = 35
+    # The net's lane, as route_net_with_obstacles prices it (a multipoint member's main keeps to the corridor too)
+    lane_free_grid, lane_ramp_grid, lane_prices = lane_terms(config, net_id, lane_path)
 
     # Route farthest pair with probe routing (same as single-ended)
     router = GridRouter(via_cost=config.via_cost_units(), h_weight=config.heuristic_weight,
@@ -6248,16 +6384,13 @@ def _route_multipoint_main_impl(
                         proximity_heuristic_cost=prox_h_cost,
                         layer_direction_preferences=config.get_layer_direction_preferences(),
                         direction_preference_cost=config.direction_preference_cost,
-                        attraction_radius=bus_attraction_radius_grid,
-                        attraction_bonus=bus_attraction_bonus,
-                        attraction_cross_layer_pct=bus_xlayer_pct,
-                        attraction_potential=env_knobs.GLOBAL_PLAN.get('attract_potential', 0))
+                        lane_free=lane_free_grid, lane_ramp=lane_ramp_grid, lane_prices=lane_prices)
 
-    if attraction_path:
-        router.set_attraction_path(attraction_path)
+    if lane_path:
+        router.set_lane_path(lane_path)
         if config.verbose:
-            layers_in_path = set(p[2] for p in attraction_path)
-            print(f"    Bus attraction: {len(attraction_path)} path points, layers={layers_in_path}, radius={bus_attraction_radius_grid} grid, bonus={bus_attraction_bonus}")
+            layers_in_path = set(p[2] for p in lane_path)
+            print(f"    Lane: {len(lane_path)} points, layers={layers_in_path}, free {lane_free_grid} + ramp {lane_ramp_grid} grid, prices {lane_prices}")
 
     # Per-layer fractional track margins (#156): exact extra half-width over
     # the stamps' reserve, no ceil, no +1 (see track_margins_for_net).
@@ -6392,7 +6525,7 @@ def _route_multipoint_main_impl(
             if new_pad_info:
                 retry = route_multipoint_main(
                     pcb_data, net_id, config, obstacles, new_pad_info,
-                    attraction_path=attraction_path, state=state,
+                    lane_path=lane_path, state=state,
                     _stub_switch_round=True)
             if retry and not retry.get('failed') and retry.get('path'):
                 print(f"  MULTIPOINT STUB SWITCH: main edge routed after "
@@ -6578,7 +6711,7 @@ def _route_multipoint_main_impl(
                   f"Phase 1 tries the next edge")
             retry = route_multipoint_main(
                 pcb_data, net_id, config, obstacles, pad_info,
-                attraction_path=attraction_path, state=state,
+                lane_path=lane_path, state=state,
                 _stub_switch_round=_stub_switch_round,
                 _deferred_main_edges=frozenset(_deferred))
             if retry is not None:
@@ -8003,6 +8136,7 @@ def _reusable_same_net_via(pcb_data, net_id, x, y, new_drill, config,
     return best[1] if best else None
 
 
+@_queries_copper
 def _path_to_segments_vias(
     path: List[Tuple[int, int, int]],
     coord: GridCoord,

@@ -220,23 +220,11 @@ def find_via_position(
     # Collect all valid via positions, sorted by distance
     valid_positions = []
 
-    # Open via cells within the search radius. The Rust obstacle map returns
-    # every non-via-blocked cell nearest-first in one batched FFI call
-    # (grid_router 0.16.0), replacing an O(radius^2) per-cell is_via_blocked()
-    # spiral - the wide-radius plane-tap search was thousands of FFI calls. Fall
-    # back to the spiral if the binary predates the batch query.
-    if hasattr(obstacles, 'open_via_cells_within'):
-        open_cells = obstacles.open_via_cells_within(pad_gx, pad_gy, max_radius_grid)
-    else:
-        open_cells = []
-        for radius in range(1, max_radius_grid + 1):
-            for dx in range(-radius, radius + 1):
-                for dy in range(-radius, radius + 1):
-                    if abs(dx) != radius and abs(dy) != radius:
-                        continue
-                    gx, gy = pad_gx + dx, pad_gy + dy
-                    if not obstacles.is_via_blocked(gx, gy):
-                        open_cells.append((gx, gy))
+    # Open via cells within the search radius: the Rust obstacle map returns
+    # every non-via-blocked cell nearest-first in one batched FFI call, where a
+    # per-cell is_via_blocked() spiral was thousands of calls on the wide-radius
+    # plane-tap search.
+    open_cells = obstacles.open_via_cells_within(pad_gx, pad_gy, max_radius_grid)
 
     # Thin candidate via sites to ~1 per via-radius bin (#263). A wide forced-via
     # search (max_search_radius 10mm at 0.05 grid = ~125k cells) otherwise
@@ -2881,6 +2869,7 @@ def _stitch_plane_area_vias(
         models_by_layer: Dict[str, List[Tuple]] = {}
         for layer in layers:
             zsrc = [SimpleNamespace(net_id=net_id, layer=layer,
+                                    priority=zd.get('priority', 0),
                                     clearance=zd.get('clearance'),
                                     min_thickness=zd.get('min_thickness'),
                                     polygon=zd.get('polygon_points'))
@@ -4684,6 +4673,9 @@ Examples:
     from list_nets import (board_default_netclass_clearance, board_default_netclass_param,
                            resolve_cli_floor)
     _vs_explicit = args.via_size is not None or args.via_drill is not None
+    # #2113: an EXPLICIT pair (both given) -- its own ring caps the board
+    # ring held when the fab floor pins it (fab_tiers.resolve_via_pair)
+    _vp_explicit = args.via_size is not None and args.via_drill is not None
     for _pname, _nckey, _fallback in (('track_width', 'track_width', defaults.TRACK_WIDTH),
                                       ('via_size', 'via_diameter', defaults.VIA_SIZE),
                                       ('via_drill', 'via_drill', defaults.VIA_DRILL)):
@@ -4735,6 +4727,7 @@ Examples:
     __import__('fab_tiers').set_policy_from_args(args, args.input_file)  # #857
     _pinned_floors = enforce_fab_floors(
         count_copper_layers_in_file(args.input_file),
+        via_explicit=_vp_explicit,
         track_width=getattr(args, 'track_width', None),
         clearance=getattr(args, 'clearance', None),
         clearance_ceiling=getattr(args, 'clearance_ceiling', None),

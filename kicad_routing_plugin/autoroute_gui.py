@@ -2,8 +2,8 @@
 KiCad Routing Tools - Autorouter sub-tab (Auto tab notebook).
 
 Runs the CLI's `py_router/autoroute.py` -- the deterministic chain it builds
-from the board itself (planes, fanouts, decap clearance, diff pairs, route
-passes) -- as a subprocess on a SNAPSHOT of the open board, and shows what it
+from the board itself (fine-pitch parts aligned to the routing grid,
+planes, fanouts, decap clearance, diff pairs, route passes) -- as a subprocess on a SNAPSHOT of the open board, and shows what it
 is doing from the machine-readable lines it prints:
 
   AUTOROUTE_PLAN      -> the Plan pane (design rules and where they came
@@ -184,7 +184,8 @@ class AutorouteOptionsPanel(wx.Panel):
         self.keep_placement = wx.CheckBox(self, label="Keep placement (--keep-placement)")
         self.keep_placement.SetToolTip(
             "No step moves a part: the decap step, which moves decoupling caps off "
-            "the fanout copper, is not run.")
+            "the fanout copper, is not run, nor the step that nudges a fine-pitch "
+            "part onto the routing grid (that board then routes on the fine grid).")
         grid.Add(self.keep_placement, 0, wx.ALIGN_CENTER_VERTICAL)
         grid.AddSpacer(0)
         self.write_fill = wx.CheckBox(self, label="Write filled zones (--write-fill)")
@@ -294,8 +295,8 @@ class AutorouteTab(wx.Panel):
                                      size=(-1, 136))
         self.plan_text.SetValue(
             "Run Autorouter routes a snapshot of this board with py_router/"
-            "autoroute.py: it reads the board, plans its chain (planes, fanouts, "
-            "decap clearance, diff pairs, route passes) and shows it here.")
+            "autoroute.py: it reads the board, plans its chain (grid alignment, planes, "
+            "fanouts, decap clearance, diff pairs, route passes) and shows it here.")
         plan_sizer.Add(self.plan_text, 1, wx.EXPAND | wx.ALL, 3)
         left.Add(plan_sizer, 0, wx.EXPAND)
 
@@ -895,7 +896,8 @@ class AutorouteTab(wx.Panel):
         except OSError:
             pass
         moved = sum(int((r.get('summary') or {}).get('moved') or 0)
-                    for r in self.rows if r.get('tool') == 'decap' and r.get('state') == 'done')
+                    for r in self.rows
+                    if r.get('tool') in ('decap', 'pose') and r.get('state') == 'done')
         open_nets = s.get('open_nets') or []
         lines = [f"Ships {s.get('final_step')} ({s.get('final_tag')}): "
                  f"{s.get('open')} open net(s)"
@@ -905,8 +907,8 @@ class AutorouteTab(wx.Panel):
         if counts:
             lines.append(
                 f"Apply makes the open board match it: {counts['tracks'] + counts['arcs']} "
-                f"track(s), {counts['vias']} via(s), {counts['zones']} zone(s); the decap "
-                f"step moved {moved} part(s). The confirmation lists every change.")
+                f"track(s), {counts['vias']} via(s), {counts['zones']} zone(s); the steps "
+                f"that move parts moved {moved}. The confirmation lists every change.")
         return "\n".join(lines)
 
     # ------------------------------------------------------------- apply

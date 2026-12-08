@@ -60,7 +60,10 @@ values it consumes the tokens after it, so pass the output via `--output` or put
 A pattern prefixed with `!` excludes the nets it matches (`--nets "*" "!GND"`);
 a list of exclusions only implies `*`. A pattern without a sheet path (`GND`,
 `VCC*`) also matches the last path component of a hierarchical net (`/GND`),
-so the plain spelling works on a sheet-qualified board. A `!`-name that is
+so the plain spelling works on a sheet-qualified board -- except that a plain
+name which IS a net's whole name selects that net alone: `ENABLE` never also
+takes a sheet's `TEST/ENABLE`, and the run says
+which namesakes it left out (name them to take them too). A `!`-name that is
 itself a net on the board is that net (an active-low signal), and `\!` escapes
 the `!`. A single-pad `unconnected-*` net is left out of a wildcard. A
 multi-pad one on ONE footprint (a connector's shield or mounting tabs, a
@@ -875,7 +878,11 @@ narrowing with net / kind / requested / delivered / site, the fab-tier escalatio
 count, and the `.kicad_dru` rules the tool could not honour), an `escalations`
 count in `JSON_SUMMARY_MIN`, and one end-of-run line (`Design rules [--escalation
 fab, --fab-tier auto]: 7 feature(s) on 3 net(s) delivered below the requested
-size (...)`). `--strict-sizes` makes that line a non-zero exit. Every routing CLI
+size (smallest track width 0.1667 mm vs 0.2 mm requested)`). "Requested" is the
+size the recorded copper was measured against -- the net's wider class / power /
+input width, or an impedance width, not necessarily the run's `--track-width`; the
+row in `design_rules.narrowed` names the net and the site.
+`--strict-sizes` makes that line a non-zero exit. Every routing CLI
 prints the line and honours the flag; the non-route CLIs add `design_rules` to their
 `JSON_SUMMARY` only when the run narrowed something, and the GUI's diff, planes and
 fanout tabs print the same line in their log.
@@ -950,8 +957,22 @@ The selected tier and the board's own minimums bound what the router may descend
 on its own, never an explicit request: `--via-size 0.3` under the hard `standard` tier
 is routed at 0.3 as asked (no automatic descent below it), exactly as a request below a
 stock Board Setup minimum is. The GUI pins the corresponding Basic-tab spin control the
-same way. Grade verification (`check_drc.py`) grades sizes at the board's own minimums
-and rules (what KiCad grades) raised to the same physical floor.
+same way. When the floor does pin one value of a via pair, the size grows to hold the
+BOARD's `min_via_annular_width` (the drill pinned up from 0.1 to 0.15 on a 0.25 mm via
+grows it to 0.30, not to a 0.05 mm ring the board grades short); a pair that needs no
+pin is left exactly as asked. The pair may be explicit or the Default net class's (an
+omitted `--via-size` / `--via-drill`, or an unchecked GUI override box, is read off the
+class first), and both fronts draw it through one rule, `fab_tiers.resolve_via_pair`.
+For an EXPLICIT pair -- both `--via-size` and `--via-drill`, or both GUI via override
+boxes checked -- the ring held is `max(fab ring, min(declared ring, (size - drill) / 2))`:
+a declared ring above the ring the pair itself asks for is stale for the run, as a request
+below any other Board Setup minimum is (`--via-size 0.25 --via-drill 0.1` on a board
+declaring 0.10 draws 0.30/0.15). A pair filled from the class, or one a step sizes itself,
+holds the declared ring (0.35/0.15 there); the descent floors and the `--escalation board`
+raise of a self-sized via (#1775) are unchanged.
+Grade verification (`check_drc.py`)
+grades sizes at the board's own minimums and rules (what KiCad grades) raised to the
+same physical floor.
 
 ### Post-Route DRC Settings
 
@@ -1062,8 +1083,6 @@ Detects groups of nets with clustered endpoints (buses), plans a corridor with r
 | `--bus` | off | Enable bus detection and routing |
 | `--bus-detection-radius` | 5.0 | Max endpoint distance for nets to form a bus (mm) |
 | `--bus-min-nets` | 2 | Minimum number of nets for a raw clique (the strict geometric filter then keeps a group only with 3 or more) |
-| `--bus-attraction-radius` | 5.0 | Reach of the attraction around the corridor or neighbor path (mm) |
-| `--bus-attraction-bonus` | 5000 | Attraction strength: `bonus/50` percent off a step's cost, capped at 90% (the default is at the cap) |
 
 ### Guide Corridor Options (preferred route)
 
@@ -1103,7 +1122,7 @@ Notes:
   lines) if you want several nets to follow it comfortably.
 - The guide applies to every net routed in the run, so select only the nets you want it to
   steer. Members of a detected bus (`--bus`) whose group clustered at its targets route in one
-  direction under the bus attraction and skip the guide.
+  direction along the bus's lane and skip the guide.
 - The route is built by routing A* legs between the waypoints and concatenating them. A
   multi-point tap or a detour can cross an earlier leg of the **same** net. KiCad allows
   same-net copper to overlap, so the net stays connected and DRC-clean against other nets,
@@ -1532,7 +1551,7 @@ disconnection verdict down 8 and DRC down 13, and it composes with heuristic
 weight 2.3). 25 and 100 both measured worse. Do not lower it for BGA escape
 routing: 25 lost on a corpus that includes BGA escape boards.
 
-All cost knobs (via cost, proximity costs, attraction bonuses) are calibrated at a 0.1mm
+All cost knobs (via cost, proximity costs, the cross-layer attraction bonus, the lane price) are calibrated at a 0.1mm
 reference grid and scale internally so the cost per mm of path is the same at any
 `--grid-step` - changing the grid resolution does not change what the router optimizes for.
 
