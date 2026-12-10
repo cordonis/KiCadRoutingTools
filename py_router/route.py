@@ -411,7 +411,9 @@ def _emit_summary_min(gate_report: Optional[dict] = None,
                       status: Optional[str] = None,
                       pour_cuts: Optional[list] = None,
                       pad_contacts: Optional[list] = None,
-                      pad_grazes: Optional[list] = None) -> None:
+                      pad_grazes: Optional[list] = None,
+                      deferred_audits: Optional[list] = None,
+                      deferred_owed: Optional[list] = None) -> None:
     """Print the ONE compact verdict line for an outermost run.
 
     Shared by the normal end-of-run path and the two "nothing to route" early
@@ -428,6 +430,9 @@ def _emit_summary_min(gate_report: Optional[dict] = None,
     try:
         from route_summary import merge_summaries as _ms, summary_min
         _m = _ms(list(_SUMMARY_SINK), _RECONCILE_RAISED[0], _FINAL_REGRADE[0])
+        if _m and 'final_regrade' in (deferred_audits or ()):
+            from route_summary import apply_unregraded_tally
+            apply_unregraded_tally(_m, list(_SUMMARY_SINK))
         if _m is None and status is not None:
             # The early returns fire before any summary is built, so there is
             # nothing in the sink to merge: synthesize the empty tally rather
@@ -458,9 +463,38 @@ def _emit_summary_min(gate_report: Optional[dict] = None,
         if pad_grazes:
             # #1681: the pads it ships foreign copper inside the clearance of.
             _min['pad_grazes'] = sorted({c['pad'] for c in pad_grazes})
+        if deferred_audits:
+            # --defer-audits: NOT run on this step's board; a later step's.
+            _min['deferred_audits'] = list(deferred_audits)
+        if deferred_owed:
+            # --defer-audits: what earlier steps deferred and this step, run
+            # without the flag, did not run either -- still owed
+            _min['deferred_audits_owed'] = list(deferred_owed)
+        _dfr = (_FINAL_REGRADE[0] or {}).get('deferred')
+        if _dfr:
+            # the deferring steps' nets this step re-graded for them
+            _min['deferred_regrade'] = {
+                'graded_nets': _dfr['graded_nets'],
+                'broken': sorted(d['net_name'] for d in _dfr['broken'])}
         print("JSON_SUMMARY_MIN: " + json.dumps(_min, sort_keys=True))
     except Exception as _e:                                     # noqa: BLE001
         print(f"  WARNING: could not emit JSON_SUMMARY_MIN: {_e}")
+
+
+def _deferred_owed_early(pcb_data, input_file, defer_audits) -> Optional[list]:
+    """--defer-audits on the "nothing to route" early returns: they run no
+    end-of-run audit, so what earlier route steps deferred is still owed,
+    and a step without the flag says so (deferred_audits.owed_here). The
+    record is left as it was."""
+    if defer_audits:
+        return None
+    try:
+        import deferred_audits as _da
+        from protected_nets import _pcb_data_namespace
+        return _da.owed_here(_pcb_data_namespace(pcb_data, input_file),
+                             'it routed nothing')
+    except Exception:                                           # noqa: BLE001
+        return None
 
 
 def _oracle_checked_pours() -> bool:
@@ -677,7 +711,8 @@ def _final_regrade(pcb_data, output_file: str, return_results: bool,
                    orig_seg_by_net: Dict[int, list],
                    orig_via_by_net: Dict[int, list],
                    orig_copper=None, exact_links=None, exact_landed=(),
-                   project_from: Optional[str] = None) -> Optional[dict]:
+                   project_from: Optional[str] = None,
+                   defer: bool = False, owed_nets=None) -> Optional[dict]:
     """Grade the board this run SHIPS over every net it owns (#1069).
 
     The merged tally used to be the LAST summary's failure state, and each
@@ -716,6 +751,14 @@ def _final_regrade(pcb_data, output_file: str, return_results: bool,
     reconciliation; a net among them that the fill model credits is graded on
     KiCad's exact fill instead (_exact_open_grades, #1339).
 
+    `defer` (--defer-audits): the grade is left to the chain's last route
+    step, and {'deferred_nets': [...]} -- the nets it would have graded --
+    is returned instead of a record, with nothing printed or stored. Not when
+    one of those nets owns a pour: the improvement gate reads the re-grade of
+    a pour net, so that step keeps its own. `owed_nets` are the nets earlier
+    deferring steps left: those this run does not own itself are graded on
+    the same board and reported apart, in the record's `deferred`.
+
     Prints the record as `JSON_REGRADE:` (merge_route_summaries reads it from
     the log), stores it for --json-out and JSON_SUMMARY_MIN, prints a
     whole-run headline, and returns it. Returns None when there is no board
@@ -743,8 +786,6 @@ def _final_regrade(pcb_data, output_file: str, return_results: bool,
         segs_by_net = vias_by_net = None
         final_segs, final_vias = board.segments, board.vias
         label = 'file'
-    _pour_fill = (_regrade_pour_fill(board, output_file, project_from)
-                  if label == 'file' else None)
     name_of = {nid: n.name for nid, n in board.nets.items()}
     id_of = {n: nid for nid, n in name_of.items()}
     named = named_nets(list(_SUMMARY_SINK))
@@ -754,6 +795,18 @@ def _final_regrade(pcb_data, output_file: str, return_results: bool,
         changed = {n for n in set(input_signature) | set(final_sig)
                    if input_signature.get(n) != final_sig.get(n)}
     extra = sorted(changed - set(named))
+    if defer:
+        from kicad_parser import pour_zones as _pz_defer
+        _pours = {name_of.get(z.net_id) for z in _pz_defer(
+            getattr(board, 'zones', None) or [])}
+        _own_pours = sorted(_pours & (set(named) | changed))
+        if not _own_pours:
+            return {'deferred_nets': sorted(set(named) | changed)}
+        print(f"  Final re-grade NOT deferred: this step owns pour net(s) "
+              f"{', '.join(_own_pours[:8])}, whose re-grade the improvement "
+              f"gate reads")
+    _pour_fill = (_regrade_pour_fill(board, output_file, project_from)
+                  if label == 'file' else None)
     graded = grade_nets(board, [id_of[n] for n in list(named) + extra
                                 if n in id_of],
                         segs_by_net=segs_by_net, vias_by_net=vias_by_net)
@@ -846,6 +899,25 @@ def _final_regrade(pcb_data, output_file: str, return_results: bool,
     record['broken_by_run'] = _by_run
     if _pour_fill is not None:
         record['pour_fill'] = _pour_fill
+    # --defer-audits: the nets earlier route steps left to this re-grade, on
+    # the same board. Those this run owns are in its own tally above.
+    if owed_nets is not None:
+        _mine = set(named) | set(extra)
+        _owed_ids = [id_of[n] for n in sorted(set(owed_nets) - _mine)
+                     if n in id_of]
+        _owed_gr = grade_nets(board, _owed_ids, segs_by_net=segs_by_net,
+                              vias_by_net=vias_by_net) if _owed_ids else {}
+        record['deferred'] = {
+            'graded_nets': len(_owed_gr),
+            'owned_by_this_step': len(set(owed_nets) & _mine),
+            'broken': [{'net_name': name_of[nid],
+                        'failed_pads': g['failed_pads']}
+                       for nid, g in sorted(_owed_gr.items(),
+                                            key=lambda kv: name_of[kv[0]])
+                       if g['broken']]}
+        # (a dict update, as the record's other timing: a report, never a
+        # decision -- tests/test_713_wallclock_census)
+        record.update({'seconds': _t1069.time() - _t0})
     # Round-trip so the in-process document equals what the log parses back.
     record = json.loads(json.dumps(record))
     print(f"JSON_REGRADE: {json.dumps(record)}")
@@ -902,6 +974,18 @@ def _final_regrade(pcb_data, output_file: str, return_results: bool,
     if record['failed']:
         print(f"  {RED}Ships broken: {record['failed']} net(s) -- the `failed` "
               f"count, over every net the run owns{RESET}")
+    _dfr = record.get('deferred')
+    if _dfr:
+        _db = [d['net_name'] for d in _dfr['broken']]
+        print(f"  {RED if _db else ''}Earlier steps' nets, their re-grade "
+              f"deferred to this step: {_dfr['graded_nets']} graded"
+              + (f", {len(_db)} BROKEN on this board (not in `failed`): "
+                 f"{', '.join(_db[:12])}"
+                 + (f" (+{len(_db) - 12} more)" if len(_db) > 12 else '')
+                 if _db else ", all connected")
+              + (f" ({_dfr['owned_by_this_step']} more are this step's own, "
+                 f"in its tally above)" if _dfr['owned_by_this_step'] else '')
+              + (RESET if _db else ''))
     return record
 
 
@@ -2626,6 +2710,54 @@ def _art_terminals_scoped(fn):
 
 
 @_art_terminals_scoped
+def _warn_mixed_route_groups(pcb_data, input_file, routed_ids) -> List[int]:
+    """WARN when this call routes nets of two or more groups a pairwise
+    .kicad_dru clearance rule keeps apart (kicad_dru.scoped_route_groups):
+    each obstacle is stamped at the widest clearance any routed net needs
+    against it, so the rule's value reaches nets it does not bind (a shift
+    register whose fast inputs and outputs alternate on 0.65 mm: every pin
+    walled at 1 mm). Returns the indices of the groups the call spans."""
+    from kicad_dru import scoped_route_groups, route_groups_spanned
+    groups = scoped_route_groups(pcb_data, input_file or None)
+    spanned = route_groups_spanned(groups, routed_ids)
+    if len(spanned) < 2:
+        return spanned
+    rules = sorted({r for i in spanned for r in groups[i]['rules']})
+    sizes = ', '.join(f"{len(set(groups[i]['nets']) & set(routed_ids))} "
+                      f"{'bound' if groups[i]['bound'] else 'unbound'}" for i in spanned)
+    print(f"{YELLOW}WARNING: this step routes nets of {len(spanned)} groups that the "
+          f".kicad_dru clearance rule(s) {', '.join(repr(r) for r in rules)} keep apart "
+          f"({sizes}). A routing call stamps each obstacle at the widest clearance any "
+          f"net it routes needs against it, so the rule's value walls in nets it does "
+          f"not bind. Route each group in its own route.py step: "
+          f"`python3 py_router/list_nets.py <board> --route-groups` prints them "
+          f"with their --nets.{RESET}")
+    return spanned
+
+
+def _drop_widening_rip_candidates(config, pcb_data, routed_ids, candidates,
+                                  net_clearances, what) -> List[int]:
+    """`candidates` (pre-existing nets this call may rip) less those a scoped
+    .kicad_dru clearance rule (#1491) prices apart from `routed_ids`. A rip
+    candidate joins the routed set the stamps are maxed over, so a net an
+    earlier step routed in another route group would bring back the pricing
+    the split took out (the comparator inputs routed first walled in every
+    shift-register pin of the fast step that way). Says which it left out."""
+    if not candidates or getattr(config, 'scoped_clearance', None) is None:
+        return candidates
+    from kicad_dru import scoped_widening_nets
+    wide = set(scoped_widening_nets(config, pcb_data, routed_ids, candidates,
+                                    net_clearances))
+    if not wide:
+        return candidates
+    names = sorted(pcb_data.nets[n].name for n in wide)
+    print(f"{len(wide)} {what} net(s) left out of rip candidacy: a clearance rule in "
+          f"the .kicad_dru prices them apart from the nets routed here, and re-routing "
+          f"them would widen this call's stamps "
+          f"({', '.join(names[:6])}{'...' if len(names) > 6 else ''})")
+    return [n for n in candidates if n not in wide]
+
+
 def batch_route(input_file: str, output_file: str, net_names: List[str],
                 layers: List[str] = None,
                 # #530: cap every auto-read net class at this clearance (the
@@ -2838,7 +2970,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 # routing" unticked), so the #650 in-run floor sync must not
                 # lower them either: the output project ships as authored, and
                 # the in-run audits grade the pours at the authored floors.
-                fix_drc_settings: bool = True) -> Tuple[int, int, float]:
+                fix_drc_settings: bool = True,
+                # --defer-audits (deferred_audits.py): an intermediate route
+                # step of a chain leaves its disclosure-only end-of-run passes
+                # to the next route step that runs without it. Outermost run
+                # only; both fronts (the Route tab's "Defer audits" box).
+                defer_audits: bool = False) -> Tuple[int, int, float]:
     """
     Route single-ended nets using the Rust router.
 
@@ -2954,6 +3091,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         # #1807: no earlier run's gate record may be persisted as this one's.
         from improvement_gate import note_lap_history as _nlh1807
         _nlh1807(None)
+        # --defer-audits: likewise no earlier run's record of what it
+        # deferred (a GUI run whose results were never applied).
+        from deferred_audits import note as _note_da
+        _note_da(None)
     if not _SUMMARY_SINK:
         # First (outermost) entry of this process's run: start the
         # protected-net refusal record clean. The nested sub-runs re-enter
@@ -3080,6 +3221,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         _rpm666 = sys.modules.get('repair_planes')
         if _rpm666 is not None and hasattr(_rpm666, 'repair_planes'):
             _rpm666.repair_planes.handed_back_cap_moves = []
+        # The nets this run's plan routes (plan_together.KEPT), which no lap
+        # of the run rips: process-wide for the laps, so it starts empty here,
+        # as in a CLI step's own process. The GUI runs every step in KiCad's
+        # one process, where an earlier run's names kept their nets from
+        # every later run's rip candidates.
+        _pt_kept = sys.modules.get('plan_together')
+        if _pt_kept is not None:
+            _pt_kept.KEPT.clear()
     # #1621: a net this step's --nets negates ('!/RF') is hands-off for every
     # pass of the run that picks a net to rip -- the main pass's candidacy,
     # the plane finalize's blocker rip-up and the sub-runs sharing this
@@ -3924,7 +4073,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 f"First few: {', '.join(repr(n) for n in list(net_names)[:5])}")
         print("No valid nets to route!")
         if final_reconcile:
-            _emit_summary_min(status='no_valid_nets')
+            _emit_summary_min(status='no_valid_nets',
+                              deferred_owed=_deferred_owed_early(
+                                  pcb_data, input_file, defer_audits))
         _write_summary_min_file(json_out, 'no_valid_nets')
         if return_results:
             return 0, 0, 0.0, _empty_results_data()
@@ -4089,7 +4240,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             _pc_done, _pg_done = audit_shipped(pcb_data, clearance=clearance,
                                                area=getattr(config, 'area_clearance', None))
             _emit_summary_min(status='already_connected', pad_contacts=_pc_done,
-                              pad_grazes=_pg_done)
+                              pad_grazes=_pg_done,
+                              deferred_owed=_deferred_owed_early(
+                                  pcb_data, input_file, defer_audits))
         _extra1499 = {
             **({'keep_away': _ka_done} if _ka_done else {}),
             **({'pad_contacts': _pc_done} if _pc_done else {}),
@@ -4191,6 +4344,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     install_track_clearances(config, track_clearances, input_file, pcb_data,
                              routed_net_ids=[nid for _, nid in net_ids],
                              scoped_rules=scoped_clearance_rules)
+    if final_reconcile and getattr(config, 'scoped_clearance', None) is not None:
+        # A pairwise scoped rule prices each obstacle at the widest clearance
+        # ANY routed net needs against it, so one call routing both groups it
+        # keeps apart walls in nets the rule does not bind. Said once, at the
+        # top-level call (its nested sub-runs route a subset it chose).
+        _warn_mixed_route_groups(pcb_data, input_file, [nid for _, nid in net_ids])
     # Net-filtered keep-outs: the board's .kicad_dru `disallow` rules on a
     # named rule area, derived with config.rules just above (net_keepouts.
     # derive_area_keepouts) and stamped per net while a bound net routes.
@@ -4530,6 +4689,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     context="--rip-existing-nets"))
                 existing_rippable = [n for n in existing_rippable
                                      if pcb_data.nets[n].name in _keep]
+        existing_rippable = _drop_widening_rip_candidates(
+            config, pcb_data, all_net_ids_to_route, existing_rippable,
+            net_clearances, '--rip-existing-nets')
         if existing_rippable:
             names = [pcb_data.nets[n].name for n in existing_rippable[:6]]
             print(f"{len(existing_rippable)} pre-existing net(s) eligible for rip-up: "
@@ -4714,6 +4876,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                 if n in net_clearances])
             _pe_auto = [n for n in _pe_auto
                         if net_clearances.get(n, 0.0) <= _pe_floor0 + 1e-12]
+        # The same for a scoped .kicad_dru rule (#1491).
+        _pe_auto = _drop_widening_rip_candidates(
+            config, pcb_data, all_net_ids_to_route + existing_rippable
+            + relocatable_plane_ids, _pe_auto, net_clearances, 'pre-existing')
         if _pe_auto:
             print(f"{len(_pe_auto)} unprotected pre-existing net(s) registered "
                   f"as main-pass rip candidates (<=30 seg/<=6 via, "
@@ -4736,6 +4902,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         config.net_track_widths = {}
                     config.net_track_widths[_nid] = _w_in
             existing_rippable.extend(_pe_auto)
+    # A net this run's plan routed (plan_together.KEPT) is no rip candidate of a lap of the same run: the plan is one
+    # consistent set, and a lap that takes one net of it apart trades a joined net for another.
+    if existing_rippable and 'plan_together' in sys.modules:
+        _kept_pt = sys.modules['plan_together'].KEPT
+        if _kept_pt:
+            existing_rippable = [n for n in existing_rippable
+                                 if not (n in pcb_data.nets and pcb_data.nets[n].name in _kept_pt)]
     # #1156: this run's rip authority over pre-existing copper (--rip-existing-
     # nets matches plus the automatic candidacy above), for the blocker hint:
     # it used to tell the agent to grant --rip-existing-nets for nets this
@@ -4770,6 +4943,59 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         given=pour_barriers)
     _clk.mark("pour guard (KiCad zone refill + island scan)")
     _reconcile_kwargs['pour_barriers'] = list(config.pour_barriers)
+    # The run's nets planned together (plan_together, KICAD_PLAN_TOGETHER): here, once the run's rules stand -- its
+    # clearances above, its guarded pours just now -- since the plan is made on a base obstacle map built as the
+    # run's own. Top-level runs only: a lap routes what the run left, on the board the plan's routes already stand on.
+    if final_reconcile and env_knobs.PLAN_TOGETHER:
+        from plan_together import plan_run
+        plan_run(pcb_data, config, single_ended_nets, net_clearances=net_clearances,
+                 tap_ids=list(all_net_ids_to_route))
+        # The supply pads' vias the plan found with the routes (KICAD_PLAN_TAPS) are this run's copper outside any
+        # net's result, as a stub's layer-swap via is: laid on the board now -- before the run's maps and its record
+        # of the input's copper, so every map holds them and no sync takes them off -- and shipped through the same
+        # channel, which the writers of both fronts emit and every removal of the run's own copper reaches.
+        _taps_pt = getattr(config, '_planned_taps', None) or ()
+        if _taps_pt:
+            from pcb_modification import bump_copper_epoch as _bce_pt
+            for _r_pt in _taps_pt:
+                pcb_data.segments.extend(_r_pt['new_segments'])
+                all_swap_segments.extend(_r_pt['new_segments'])
+                pcb_data.vias.extend(_r_pt['new_vias'])
+                all_swap_vias.extend(_r_pt['new_vias'])
+            _bce_pt(pcb_data)
+            print(f"Plan: {len(_taps_pt)} supply pad(s) tapped by the plan laid "
+                  f"({sum(len(r['new_segments']) for r in _taps_pt)} track(s), "
+                  f"{sum(len(r['new_vias']) for r in _taps_pt)} via(s))", flush=True)
+        # A route the plan kept as far as it reaches (plan_together, `_planned_parts`) is its net's copper from here
+        # on: laid as the supply pads' vias are, before the run's maps and its record of the input's copper, and
+        # shipped through the same channel. The run's search finishes the net from it at its turn, first among the
+        # nets searched, and no later net of the run rips it (single_ended_loop).
+        _parts_pt = getattr(config, '_planned_parts', None) or {}
+        if _parts_pt:
+            from pcb_modification import bump_copper_epoch as _bce_pp
+            for _r_pp in _parts_pt.values():
+                pcb_data.segments.extend(_r_pp['new_segments'])
+                all_swap_segments.extend(_r_pp['new_segments'])
+                pcb_data.vias.extend(_r_pp['new_vias'])
+                all_swap_vias.extend(_r_pp['new_vias'])
+            _bce_pp(pcb_data)
+            print(f"Plan: {len(_parts_pt)} route(s) kept as far as they reach laid "
+                  f"({sum(len(r['new_segments']) for r in _parts_pt.values())} track(s), "
+                  f"{sum(len(r['new_vias']) for r in _parts_pt.values())} via(s))", flush=True)
+        # The nets the plan found no way of their own for at the run's grid: asked at the rescue's finer grid and floor
+        # sizes NOW, among the plan's routes, before any route is laid (net_rescue.route_boxed_first); each it joins
+        # is laid with the plan's routes.
+        _boxed_pt = getattr(config, '_plan_boxed', None) or ()
+        if _boxed_pt:
+            from net_rescue import route_boxed_first
+            _first_pt, _gave_pt = route_boxed_first(pcb_data, config, list(_boxed_pt),
+                                                    net_clearances=net_clearances,
+                                                    keep=getattr(config, '_planned_routes', None) or {},
+                                                    scope=all_net_ids_to_route)
+            if _first_pt or _gave_pt:
+                config._planned_routes = {n: r for n, r in (getattr(config, '_planned_routes', None) or {}).items()
+                                          if n not in _gave_pt}
+                config._planned_routes.update(_first_pt)
     # ...and the out-of-scope zone nets it left crossable (a routed net has a
     # pad inside their pour), whose connectivity the end of the run grades
     # again on the shipped copper. Outermost run only.
@@ -6092,10 +6318,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     {'x': round(p[0], 3), 'y': round(p[1], 3),
                      'component_ref': p[3] if len(p) > 3 else '?'}
                     for p in (_r209.get('disconnected_pads') or [])],
+                # sorted: a set of tuples holding a layer NAME iterates in
+                # the process's string-hash order, which varies run to run
                 'dropped_segments': [
                     {'start': list(sa[0]), 'end': list(sa[1]), 'layer': sa[2]}
-                    for sa in (_pre_segsig - _post_segsig)],
-                'dropped_vias': [{'x': vx, 'y': vy} for (vx, vy) in (_pre_viasig - _post_viasig)],
+                    for sa in sorted(_pre_segsig - _post_segsig)],
+                'dropped_vias': [{'x': vx, 'y': vy}
+                                 for (vx, vy) in sorted(_pre_viasig - _post_viasig)],
             })
         if cleanup_disconnected:
             print(f"\n{RED}WARNING: post-routing cleanup DISCONNECTED "
@@ -8651,6 +8880,40 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     net_ids_by_name=oracle_net_ids_by_name(pcb_data.nets))
                 print(f"  [finalize timing] oracle leg: "
                       f"{_time9.time() - _t9:.1f}s")
+                # A pour piece the oracle could not weld back because a
+                # route of this run cut it off: that route moves round it
+                # (pour_cut_exchange, a transaction kept only on KiCad's
+                # verdict). It edits the oracle's board and returns its
+                # copper in the oracle's keys: the GUI merges it below the
+                # way it merges the oracle's.
+                _cut9 = None
+                if _orc.get('available') and _orc.get('remaining_links'):
+                    from pour_cut_exchange import (movable_copper as _mc9,
+                                                   repair_cut_pieces as _rcp9)
+                    _mov9 = _mc9(pcb_data, results)
+                    if _mov9:
+                        _cut9 = _rcp9(
+                            _orc_file9, _orc['remaining_links'], _mov9, _ocfg,
+                            project_from=input_file,
+                            net_clearances_by_name=_ncbn9,
+                            net_widths_by_name=_wbn9,
+                            net_ids_by_name=oracle_net_ids_by_name(
+                                pcb_data.nets))
+                        if _cut9['tried']:
+                            summary['pour_cut_exchange'] = {
+                                k: _cut9[k] for k in ('repaired', 'tried',
+                                                      'time')}
+                        if _cut9.get('whole'):
+                            # (a net the repair joined a piece of but left in
+                            # more than one keeps its links: the reconcile
+                            # still owes it the rest)
+                            _rep9 = set(_cut9['whole'])
+                            _left9 = [l for l in _orc['remaining_links']
+                                      if l[0] not in _rep9]
+                            _orc['remaining'] = max(
+                                0, (_orc.get('remaining') or 0)
+                                - (len(_orc['remaining_links']) - len(_left9)))
+                            _orc['remaining_links'] = _left9
                 # #713 item 3: this leg had NO summary key at all, so an
                 # `available: False` -- the authoritative zone-aware check
                 # never running -- was invisible to every JSON_SUMMARY
@@ -8677,6 +8940,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         _orc, results_data, pcb_data, all_swap_segments,
                         all_swap_vias, '(plane finalize oracle)',
                         'Plane finalize oracle (GUI)')
+                    if _cut9 and _cut9['repaired']:
+                        _merge_staged_oracle_copper(
+                            _cut9, results_data, pcb_data, all_swap_segments,
+                            all_swap_vias, '(pour cut exchange)',
+                            'Pour cut exchange (GUI)')
                 try:
                     import json as _json9
                     print('JSON_ORACLE: ' + _json9.dumps(
@@ -9080,6 +9348,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # told not to touch it (ottercast: 52 dogbone stubs became a
             # 757-segment GND web). Explicit --rip-existing-nets from the
             # operator is honored as given; only the escalation filters.
+            def _plan_kept103():
+                # A net this run's plan routed is no rip candidate of a lap
+                # (plan_together.KEPT, dropped from existing_rippable): a
+                # grant naming it is never used, so no message claims it.
+                return (sys.modules['plan_together'].KEPT
+                        if 'plan_together' in sys.modules else set())
+
             def _filter_rip_hints103(_names):
                 # GUARD-based, not scope-based (2026-08-06): the old filter
                 # dropped every blocker outside --nets, which killed legit
@@ -9186,9 +9461,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     return False
                 _rk['rip_existing_nets'] = list(dict.fromkeys(
                     list(_have) + _fresh))
-                print(f"  Reconciliation lap authority (#572): rip "
-                      f"authority over forced-link blockers "
-                      f"{', '.join(_fresh)} -- one more lap")
+                from finer_grid_rung import authority_words as _aw572
+                print(f"  Reconciliation lap authority (#572): forced-link "
+                      f"blockers{_aw572(_fresh, _plan_kept103())} -- one "
+                      f"more lap")
                 return True
 
             if not _esc_on and _hinted:
@@ -9312,8 +9588,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 print(f"  Finer-grid rung (#1763): {len(_names)} net(s) still "
                       f"boxed in at grid {_rung1763['grid']:g} -- one more "
                       f"lap at grid {_fine:g} ({_cells / 1e6:.1f}M cells)"
-                      + (f" with rip authority over {', '.join(_fresh)}"
-                         if _fresh else "")
+                      + _fgr1763.authority_words(_fresh, _plan_kept103())
                       + f": {', '.join(_names)}")
                 return _names
 
@@ -10246,6 +10521,38 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # returned successful/failed the GUI shows -- describe the whole run
     # rather than the last reconciliation lap. Outermost run only, both
     # fronts; a re-grade that raises leaves the summary-only merge in place.
+    # ---- DEFERRED AUDITS (--defer-audits, deferred_audits.py) --------------
+    # What earlier deferring steps left for this one (_owed), and whether
+    # THIS step defers: its disclosure-only passes below are skipped and
+    # recorded as owed. Outermost run only, both fronts. The CLI carries the
+    # record in the output's project, which the writer seeds from the
+    # input's, so a board with no project cannot defer.
+    import deferred_audits as _da
+    _owed = None
+    _deferring = False
+    _deferred: List[str] = []          # what this step left to a later one
+    _owed_ran = set()                  # the owed audits this step ran
+    _defer_nets: List[str] = []
+    _pour_base_new: Dict[str, int] = {}
+    if final_reconcile and not _ckpt_stop and not skip_routing:
+        try:
+            from protected_nets import (_pcb_data_namespace as _ns_da,
+                                        pro_path_for_board as _pro_da)
+            _owed = _da.pending(_ns_da(pcb_data, input_file))
+            if defer_audits and not return_results and not (
+                    input_file and os.path.isfile(_pro_da(input_file))):
+                print(f"{YELLOW}  --defer-audits ignored: no .kicad_pro "
+                      f"beside the input board to carry the record down the "
+                      f"chain; this step runs its own audits{RESET}")
+            else:
+                _deferring = bool(defer_audits)
+        except Exception as _dae:                               # noqa: BLE001
+            print(f"  (deferred-audits record not read: "
+                  f"{type(_dae).__name__}: {_dae}); this step runs its own "
+                  f"audits")
+            _owed, _deferring = None, False
+    _pour_base = dict((_owed or {}).get('pour_before') or {})
+
     if final_reconcile and not _ckpt_stop and _SUMMARY_SINK and quick < 2:
         try:
             _rg1069 = _final_regrade(
@@ -10261,7 +10568,15 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                   + list(_oracle_open_links))
                              # the pours the verified-pour re-audit kept cut
                              + list(_vp_open_links)),
-                project_from=input_file)
+                project_from=input_file, defer=_deferring,
+                owed_nets=(_owed['nets'] if _owed and not _deferring
+                           else None))
+            if _rg1069 is not None and 'deferred_nets' in _rg1069:
+                _defer_nets = _rg1069['deferred_nets']
+                _deferred.append('final_regrade')
+                _rg1069 = None
+            elif _rg1069 is not None and _owed and not _deferring:
+                _owed_ran.add('final_regrade')
             if _rg1069 is not None:
                 successful = _rg1069['successful']
                 failed = _rg1069['failed']
@@ -10319,7 +10634,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # (the written file; the GUI's write model) against the copper it
     # started with, both through fresh fill models. Report-only.
     _pour_cuts = None
-    if final_reconcile and not _ckpt_stop and _pour_audit is not None:
+    if (final_reconcile and not _ckpt_stop and _deferring
+            and _pour_audit is not None):
+        # left to the last step, which compares the board it ships with each
+        # pour's open pads on the FIRST deferring step's input (recorded
+        # below, off the improvement gate's reading of the input board)
+        _deferred.append('pour_cuts')
+    elif final_reconcile and not _ckpt_stop and (
+            _pour_audit is not None or (_pour_base and not _deferring)):
         try:
             from pour_guard import audit_pour_cuts, format_pour_cuts
             _rd_pc = locals().get('results_data')
@@ -10334,9 +10656,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _pc_board = _pk_pc(output_file)
                 _pc_copper = (_pc_board.segments, _pc_board.vias)
             if _pc_board is not None:
-                _pour_cuts = audit_pour_cuts(pcb_data, _pour_audit[1],
-                                             _pc_board, _pc_copper,
-                                             _pour_audit[0])
+                _pour_cuts = audit_pour_cuts(
+                    pcb_data, _pour_audit[1] if _pour_audit else ([], []),
+                    _pc_board, _pc_copper,
+                    sorted(set(_pour_audit[0] if _pour_audit else ())
+                           | set(_pour_base)),
+                    baseline=_pour_base)
+                if _owed and 'pour_cuts' in _owed['audits']:
+                    _owed_ran.add('pour_cuts')
                 if _pour_cuts:
                     print(f"\n{RED}  {format_pour_cuts(_pour_cuts)}{RESET}")
                 if return_results and _rd_pc is not None:
@@ -10345,13 +10672,30 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             print(f"  WARNING: pour-cut audit skipped "
                   f"({type(_pce).__name__}: {_pce})")
 
+    if (_owed and not _deferring and 'pour_cuts' in _owed['audits']
+            and not _pour_base and final_reconcile and not _ckpt_stop):
+        _owed_ran.add('pour_cuts')      # (no reading was left to compare)
+
     # Net-filtered keep-outs: the bound-net copper the SHIPPED board has
     # inside a region. stamp() keeps the router's own searches out, but the
     # post-route passes lay copper without it, and the input may already
     # have some: KiCad grades every piece as items_not_allowed, so it is said
     # here, not found there.
     _nk_shipped = None
-    if final_reconcile and not _ckpt_stop and getattr(pcb_data, '_net_keepouts', None):
+    _has_keepouts = bool(getattr(pcb_data, '_net_keepouts', None)
+                         or getattr(pcb_data.board_info, 'keepouts', None))
+    if final_reconcile and not _ckpt_stop and _deferring:
+        # these three read the whole board, so the last step's cover it all
+        if _has_keepouts:
+            _deferred.append('keepouts')
+        _deferred.append('pad_contacts')
+        if _tap_nets1896:
+            _deferred.append('tap_vias')
+    elif final_reconcile and not _ckpt_stop and _owed:
+        _owed_ran.update(a for a in ('keepouts', 'pad_contacts', 'tap_vias')
+                         if a in _owed['audits'])
+    if (final_reconcile and not _ckpt_stop and not _deferring
+            and getattr(pcb_data, '_net_keepouts', None)):
         try:
             from net_keepouts import audit as _nk_audit, format_audit
             _rd_nk = locals().get('results_data')
@@ -10378,7 +10722,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # #1760/#1761: likewise the copper inside a board keep-out RULE AREA that
     # forbids it (check_drc's `keepout` class), absent on a board with none.
     _ra_shipped = None
-    if (final_reconcile and not _ckpt_stop
+    if (final_reconcile and not _ckpt_stop and not _deferring
             and getattr(pcb_data.board_info, 'keepouts', None)):
         try:
             from check_drc import rule_area_audit, format_rule_area_audit
@@ -10410,7 +10754,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # pass laid after the rip. Measured at the floor the writeback stores.
     # Report-only; keys absent when there is none.
     _pad_contacts_left = _pad_grazes_left = _shipped_pcl = None
-    if final_reconcile and not _ckpt_stop:
+    if final_reconcile and not _ckpt_stop and not _deferring:
         from pad_contact import audit_shipped
         _rd_pcl = locals().get('results_data')
         _pcl_floor = __import__('clearance_ledger').effective(clearance)
@@ -10435,7 +10779,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # straps and joins, the oracle's reconnect), the same reading on both
     # fronts. Report-only.
     _tap_vias1896 = None
-    if final_reconcile and not _ckpt_stop and _tap_nets1896:
+    _tap_own1896 = list(_tap_nets1896 or ())
+    if _owed and not _deferring and _owed['tap_nets']:
+        # the deferring steps' plane nets are counted with this step's
+        _tap_nets1896 = sorted(set(_tap_own1896) | set(_owed['tap_nets']))
+    if (final_reconcile and not _ckpt_stop and not _deferring
+            and _tap_nets1896):
         try:
             from tap_via_census import tap_via_census, tap_via_line
             _rd_tv = locals().get('results_data')
@@ -10462,6 +10811,38 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                       if v is not None}
     if _shipped_audit:
         print('JSON_SHIPPED_AUDIT: ' + json.dumps(_shipped_audit))
+    # --defer-audits: say what this step did NOT run, or ran for others.
+    if (_deferring and quick >= 2 and _SUMMARY_SINK
+            and 'final_regrade' not in _deferred):
+        from route_summary import named_nets as _nn_da
+        _deferred.insert(0, 'final_regrade')     # (--quick 2 runs none)
+        _defer_nets = sorted(_nn_da(list(_SUMMARY_SINK)))
+    _deferred_doc = _owed_doc = None
+    if _deferred:
+        _deferred = [a for a in _da.AUDITS if a in _deferred]
+        print(f"\n{YELLOW}  {_da.format_deferred(_deferred)}{RESET}")
+        _deferred_doc = {'deferred': list(_deferred),
+                         'run_by': 'the next route step without '
+                                   '--defer-audits'}
+        if 'final_regrade' in _deferred:
+            _deferred_doc['tally'] = ("this step's passes' own summaries, "
+                                      "not a re-grade of the written board")
+    elif _owed and not _deferring:
+        _still = [a for a in _owed['audits'] if a not in _owed_ran]
+        _ran = dict(_owed, audits=[a for a in _owed['audits']
+                                   if a in _owed_ran])
+        if _ran['audits']:
+            print(f"  {_da.format_owed(_ran)}")
+        if _still:
+            print(f"{YELLOW}  Deferred audits still owed after this step "
+                  f"(it did not run them): {_da.names(_still)}{RESET}")
+        _owed_doc = {'steps': _owed['steps'], 'audits': _ran['audits'],
+                     'nets': len(_owed['nets']), 'still_owed': _still}
+    if return_results and locals().get('results_data') is not None:
+        if _deferred_doc:
+            results_data['deferred_audits'] = _deferred_doc
+        if _owed_doc:
+            results_data['deferred_audits_run'] = _owed_doc
 
     # Per-net story dump (KICAD_NET_STORY=1): the complete journey of every
     # net -- bus membership, ordering, failures with named blockers, rips,
@@ -10473,6 +10854,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             _merged = merge_summaries(list(_SUMMARY_SINK), _RECONCILE_RAISED[0],
                                       _FINAL_REGRADE[0])
             _json_doc1173 = _merged
+            # --defer-audits: no re-grade, so the tally is the summaries'
+            # between them, not the last lap's alone.
+            if _merged is not None and 'final_regrade' in _deferred:
+                from route_summary import apply_unregraded_tally
+                apply_unregraded_tally(_merged, list(_SUMMARY_SINK))
             # #962: set on the MERGED document. The printed JSON_SUMMARY
             # predates the finalize, so it cannot carry this.
             if _merged is not None and _via_in_pad962 is not None:
@@ -10509,6 +10895,15 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _merged['net_keepouts'] = _nk_shipped
             if _merged is not None and _ra_shipped is not None:
                 _merged['rule_area_keepouts'] = _ra_shipped
+            # --defer-audits: what this step left to a later one, or ran for
+            # earlier ones.
+            if _merged is not None and _deferred_doc:
+                _merged['deferred_audits'] = _deferred_doc
+            if _merged is not None and _owed_doc:
+                _merged['deferred_audits_run'] = _owed_doc
+            if (_merged is not None and isinstance(_merged.get('regrade'), dict)
+                    and (_FINAL_REGRADE[0] or {}).get('deferred')):
+                _merged['regrade']['deferred'] = _FINAL_REGRADE[0]['deferred']
             # ALL-OR-NOTHING (#830). This was `open(json_out,'w')` +
             # `json.dump`, which truncates the destination before the first
             # chunk is encoded and then STREAMS into it -- so a failure partway
@@ -10677,6 +11072,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                           compare_connectivity, gate_verdict,
                                           format_report, entry_joins,
                                           excluded_plane_attribution)
+            from plane_fill_model import release_fill_models as _release600
             if return_results:
                 # The board the GUI applier will produce (_gui_write_model):
                 # a broken net must not grade connected on orphan copper.
@@ -10695,6 +11091,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                            for v in _l]))
                 _before_view = CopperView(pcb_data, _b_segs, _b_vias)
                 _before_map = net_connectivity_map(_before_view)
+                # (the "after" grade brings these models up to its copper)
+                _release600(_before_view)
                 _after_map = net_connectivity_map(
                     CopperView(pcb_data,
                                [s for _l in _after_s.values() for s in _l],
@@ -10708,11 +11106,21 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _before_pcb = _pk600(input_file)
                 _after_pcb = _pk600(output_file)
                 _before_map = net_connectivity_map(_before_pcb)
+                _release600(_before_pcb)
                 _after_map = net_connectivity_map(
                     _after_pcb, reuse=(_before_pcb, _before_map))
                 _name_of = (lambda nid: (_after_pcb.nets[nid].name
                                          if nid in _after_pcb.nets
                                          else f"Net {nid}"))
+            # --defer-audits: each audited pour's open pads on the input
+            # board, for the last step's pour-cut audit -- this map's reading.
+            if _deferring and _pour_audit is not None:
+                _bn600 = {_nn.name: _ni for _ni, _nn in (
+                    pcb_data if return_results else _before_pcb).nets.items()}
+                for _pn in _pour_audit[0]:
+                    _pe = _before_map.get(_bn600.get(_pn))
+                    if _pe is not None and _pn not in _pour_base:
+                        _pour_base_new[_pn] = int(_pe[1])
             # The pour nets, for gate_verdict's pour-trade tie rule.
             _zone_ids600 = {z.net_id for z in pour_zones(
                 pcb_data.zones if return_results else _after_pcb.zones)}
@@ -10910,6 +11318,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # back from the printed JSON_IMPROVEMENT_GATE line.
             apply_improvement_gate(_json_doc1173,
                                    json.loads(json.dumps(_gate_report)))
+            if _gate_report.get('verdict') == 'reject':
+                # the shipped board is the input: what it owed, it still owes
+                if _json_doc1173.get('deferred_audits_run'):
+                    _json_doc1173['deferred_audits_run']['still_owed'] = list(
+                        _owed['audits'])
+                if _json_doc1173.get('deferred_audits'):
+                    _json_doc1173['deferred_audits']['reverted'] = True
             write_summary_file(json_out, _json_doc1173)
         except Exception as _e:
             print(f"  WARNING: could not add the improvement gate to "
@@ -10928,10 +11343,40 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # batch_route prints, NOT the last line of a run: main()'s .kicad_pro
     # DRC-floor writeback reports after this, so read the log for the line,
     # do not tail it.
+    # --defer-audits: the record for the step boundary to persist. A reverted
+    # step ships its input board, record included, so it leaves that alone.
+    _reverted_da = bool(_gate_report
+                        and _gate_report.get('verdict') == 'reject')
+    if _reverted_da and _owed_doc is not None:
+        # the audits it ran read a board that does not ship
+        _owed_doc['still_owed'] = list(_owed['audits'])
+        print(f"{YELLOW}  Deferred audits: this step was reverted, so what "
+              f"earlier steps deferred is still owed{RESET}")
+    if _deferred and not _reverted_da:
+        if 'pour_cuts' in _deferred:
+            # no gate ran (a board with no input copper, the gate off): the
+            # same reading, taken here
+            try:
+                from pour_guard import open_pads_by_net
+                _pour_base_new.update(open_pads_by_net(
+                    pcb_data, _pour_audit[1],
+                    [n for n in _pour_audit[0]
+                     if n not in _pour_base and n not in _pour_base_new]))
+            except Exception as _pbe:                           # noqa: BLE001
+                print(f"  WARNING: a deferred pour's input reading was not "
+                      f"taken ({type(_pbe).__name__}: {_pbe})")
+        _da.note(_da.merged(_owed, _deferred, _defer_nets, _pour_base_new,
+                            _tap_own1896))
+    elif (_owed and not _deferring and not _reverted_da
+          and not [a for a in _owed['audits'] if a not in _owed_ran]):
+        _da.note({})
+
     if final_reconcile:
         _emit_summary_min(_gate_report, pour_cuts=_pour_cuts,
                           pad_contacts=_pad_contacts_left,
-                          pad_grazes=_pad_grazes_left)
+                          pad_grazes=_pad_grazes_left,
+                          deferred_audits=_deferred,
+                          deferred_owed=(_owed_doc or {}).get('still_owed'))
 
     if return_results:
         return successful, failed, total_time, results_data
@@ -11357,6 +11802,21 @@ For differential pair routing, use route_diff.py:
                              "re-grade), about half the time of level 1. The "
                              "board is a diagnosis, not one to ship "
                              "(JSON_SUMMARY quick)")
+    parser.add_argument("--defer-audits", action="store_true",
+                        help="For an INTERMEDIATE route step of a chain: "
+                             "leave the end-of-run passes that only disclose "
+                             "(the final re-grade of the written board, the "
+                             "pour-cut audit, the pad-contact and keep-out "
+                             "audits, the tap-via census) to the next route "
+                             "step run WITHOUT this flag, which runs them "
+                             "once over the whole board. Every pass that "
+                             "changes copper still runs, and so does the "
+                             "improvement gate. The step says what it "
+                             "deferred (console, JSON_SUMMARY_MIN and "
+                             "--json-out `deferred_audits`) and records it in "
+                             "the output's .kicad_pro; never pass it to the "
+                             "chain's last route step. See "
+                             "docs/deferred-audits.md")
     parser.add_argument("--max-ripup", type=int, default=defaults.MAX_RIPUP,
                         help=f"Maximum blockers to rip up at once during rip-up and retry (default: {defaults.MAX_RIPUP})")
     parser.add_argument("--ripup-abandon-metric",
@@ -12068,7 +12528,8 @@ For differential pair routing, use route_diff.py:
                 layer_costs=args.layer_costs,
                 add_teardrops=args.add_teardrops,
                 collect_stats=args.stats,
-                fix_drc_settings=not args.no_fix_drc_settings)
+                fix_drc_settings=not args.no_fix_drc_settings,
+                defer_audits=args.defer_audits)
 
     if args.preview:
         _ok, _fail, _t, _data = _preview_out
@@ -12205,6 +12666,12 @@ For differential pair routing, use route_diff.py:
                                 consume_lap_history())
         except Exception as e:
             print(f"  (skipped route-step trade record: {e})")
+        # --defer-audits: what this step left to the chain's last route step,
+        # or the cleared record of a step that ran what earlier ones left.
+        from deferred_audits import consume as _consume_deferred
+        from protected_nets import persist_deferred_audits
+        persist_deferred_audits(pro_path_for_board(args.output_file),
+                                _consume_deferred())
     # #910: OPT-IN delivery fill. Last, because it is the only step that wants
     # the board AND its .kicad_pro already final -- the fill is graded against
     # the project's real netclasses, and the floor writeback above is what

@@ -394,15 +394,19 @@ class RoutingDialog(wx.Dialog):
         self.fanout_tab = self._create_fanout_tab()
         self.notebook.AddPage(self.fanout_tab, "Fanout")
 
-        # Tab 6: Planes
+        # Tab 6: Bus -- the bus step (awx/route_bus.py), run as a child process
+        self.bus_tab = self._create_bus_tab()
+        self.notebook.AddPage(self.bus_tab, "Bus")
+
+        # Tab 7: Planes
         self.planes_tab = self._create_planes_tab()
         self.notebook.AddPage(self.planes_tab, "Planes")
 
-        # Tab 7: Log
+        # Tab 8: Log
         log_panel = self._create_log_tab()
         self.notebook.AddPage(log_panel, "Log")
 
-        # Tab 8: About
+        # Tab 9: About
         self.about_tab = self._create_about_tab()
         self.notebook.AddPage(self.about_tab, "About")
 
@@ -1720,6 +1724,20 @@ class RoutingDialog(wx.Dialog):
             "only this run's new copper is cleaned")
         options_inner.Add(self.keep_input_copper, 0, wx.ALL, 3)
 
+        # --defer-audits (deferred_audits.py): named after the engine param,
+        # so a plan step sets it by name. Not saved with the dialog's
+        # settings: it belongs to one step of a chain, and a reopened dialog
+        # that still deferred would leave the audits owed.
+        self.defer_audits = wx.CheckBox(options_scroll, label="Defer audits to a later route step")
+        self.defer_audits.SetToolTip(
+            "For a route step that is NOT the last one: skip the end-of-run passes "
+            "that only report (the final re-grade, the pour-cut, pad-contact and "
+            "keep-out audits, the tap-via census). The next route run with this "
+            "box clear runs them once, over the whole board. Copper-changing "
+            "passes and the improvement gate still run. Leave it clear for the "
+            "last route step")
+        options_inner.Add(self.defer_audits, 0, wx.ALL, 3)
+
         # #536 octolinear smoothing, ON by default (the brief OFF default was
         # refuted by a 147-board A/B: ON 129 incomplete nets vs OFF 149). Named
         # `smoothing` to match the engine param, so the plan executor sets it by name.
@@ -2226,6 +2244,40 @@ class RoutingDialog(wx.Dialog):
             append_log=self._append_log
         )
 
+    def _bus_sizes(self):
+        """The bus step's sizes, as route_bus.py's flags: each one the shared
+        panel's override box gives (ticked), the rest omitted -- the step then
+        resolves them as route.py does, the board's Default class (the CLI's
+        omitted flag). Min Clearance is `--clearance-ceiling` with the
+        Clearance ceiling box ticked, else `--clearance` (#530), as a plan's
+        clearance_ceiling / clearance params set them."""
+        sizes = {}
+        if self.clearance_check.GetValue():
+            sizes['clearance_ceiling' if self._ceiling_on() else 'clearance'] = \
+                self.clearance.GetValue()
+        for name in ('track_width', 'via_size', 'via_drill', 'hole_to_hole_clearance'):
+            if getattr(self, name + '_check').GetValue():
+                sizes[name] = getattr(self, name).GetValue()
+        if self.edge_clearance_check.GetValue():
+            sizes['board_edge_clearance'] = self.board_edge_clearance.GetValue()
+        return sizes
+
+    def _create_bus_tab(self):
+        """Create the Bus tab: the bus step, awx/route_bus.py, as a child
+        process on a snapshot of the board (bus_gui)."""
+        from .bus_gui import BusTab
+        return BusTab(
+            self.notebook,
+            self.pcb_data,
+            self.board_filename,
+            get_sizes=self._bus_sizes,
+            on_complete=self._on_tab_operation_complete,
+            append_log=self._append_log,
+            sync_pcb_data_callback=self._sync_pcb_data_from_board,
+            get_fix_drc=lambda: self.fix_drc_check.GetValue(),
+            get_escalation=lambda: self.escalation.GetStringSelection(),
+        )
+
     def _create_planes_tab(self):
         """Create the Planes tab for copper plane creation and repair."""
         from .planes_gui import PlanesTab
@@ -2572,6 +2624,11 @@ class RoutingDialog(wx.Dialog):
 
         # (Planes tab needs no cross-validation since #562: its repair
         # panel is gone -- the route step's finalize owns repair widths.)
+
+        # The Bus tab lists the buses the first time it is shown.
+        if (getattr(self, 'bus_tab', None) is not None and sel >= 0
+                and self.notebook.GetPage(sel) is self.bus_tab):
+            self.bus_tab.on_shown()
 
     def _on_update_schematic_changed(self, event):
         """Handle update schematic checkbox change."""
@@ -3000,6 +3057,22 @@ class RoutingDialog(wx.Dialog):
         except Exception:
             pass
         try:
+            # The Bus tab's run options (its BusOptionsPanel), each to
+            # route_bus.py's own default, so a plan step that omits one runs
+            # the CLI's: rounds, feedback_rounds, k, inproc, pack,
+            # round_edits, fanout_track_width_check (unticked: the lanes'
+            # track).
+            _bo = self.bus_tab.options
+            for _name, _val in (('rounds', defaults.BUS_ROUNDS),
+                                ('feedback_rounds', defaults.BUS_FEEDBACK_ROUNDS),
+                                ('k', 0), ('inproc', False), ('pack', False),
+                                ('round_edits', ''),
+                                ('fanout_track_width_check', False)):
+                getattr(_bo, _name).SetValue(_val)
+            _bo.fanout_track_width.Enable(False)
+        except Exception:
+            pass
+        try:
             _ft = self.fanout_tab
             # The option controls live on the bga_options / qfn_options
             # PANELS, not the tab -- a tab-only getattr silently skipped
@@ -3196,6 +3269,7 @@ class RoutingDialog(wx.Dialog):
         self.mps_reverse_rounds.SetValue(False)
         self.mps_layer_swap.SetValue(False)
         self.keep_input_copper.SetValue(False)
+        self.defer_audits.SetValue(False)
         self.smoothing.SetValue(True)
         self.chamfer_corners.SetValue(False)
         self.smooth_large_nets.SetValue(False)
@@ -3638,6 +3712,7 @@ class RoutingDialog(wx.Dialog):
             'mps_reverse_rounds': self.mps_reverse_rounds.GetValue(),
             'mps_layer_swap': self.mps_layer_swap.GetValue(),
             'keep_input_copper': self.keep_input_copper.GetValue(),
+            'defer_audits': self.defer_audits.GetValue(),
             'smoothing': self.smoothing.GetValue(),
             'chamfer_corners': self.chamfer_corners.GetValue(),
             'smooth_large_nets': self.smooth_large_nets.GetValue(),
@@ -4203,6 +4278,7 @@ class RoutingDialog(wx.Dialog):
                     mps_reverse_rounds=config.get('mps_reverse_rounds', False),
                     mps_layer_swap=config.get('mps_layer_swap', False),
                     keep_input_copper=config.get('keep_input_copper', False),
+                    defer_audits=config.get('defer_audits', False),
                     smoothing=config.get('smoothing', True),
                     chamfer_corners=config.get('chamfer_corners', False),
                     smooth_large_nets=config.get('smooth_large_nets', False),
@@ -4738,6 +4814,11 @@ class RoutingDialog(wx.Dialog):
             from improvement_gate import consume_lap_history
             from protected_nets import persist_lap_history
             persist_lap_history(_pro, consume_lap_history(), board=board)
+            # --defer-audits: what this step left to a later route step, or
+            # the cleared record of a step that ran what earlier ones left.
+            from deferred_audits import consume as _consume_deferred
+            from protected_nets import persist_deferred_audits
+            persist_deferred_audits(_pro, _consume_deferred(), board=board)
         except Exception:
             pass
 

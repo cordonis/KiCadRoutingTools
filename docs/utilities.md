@@ -45,7 +45,8 @@ runnable tool in the clone with a one-line purpose.
   [nets side by side](#nets-side-by-side-render_netspy) ·
   [power view](#power-view-render_powerpy) ·
   [routing movie](#routing-movie-route_moviepy) ·
-  [placement movie](#placement-movie-place_moviepy)
+  [placement movie](#placement-movie-place_moviepy) ·
+  [whole-route film](#whole-route-film-awxwhole_moviepy)
 - Fanout: [BGA](#bga-fanout-generator-bga_fanoutpy) ·
   [QFN/QFP](#qfnqfp-fanout-generator-qfn_fanoutpy)
 - Boards and projects: [net analyzer](#net-analyzer-list_netspy) ·
@@ -2019,6 +2020,153 @@ fast routes one at a time, 7.5 min for the full route; ch32 (25 parts) took
 - Exit codes are `place_simple.py`'s; with `--route`, 2 also when no seed
   placed legally or a route did not finish.
 
+## Whole-Route Film (`awx/whole_movie.py`)
+
+A film of one whole-route run (a research tool of the experimental bus
+step), each stage explained on the board as the run took it. RUNDIR is
+`whole_route.py`'s OUTDIR, or a bus step's own run (`route_bus.py`'s
+`BUS.bus/run`, under the group's directory: `SRC-DEST.bus/solo/DEST/`, or
+`SRC-DEST.bus/neg/DEST/` for a bus of a negotiated group).
+
+```bash
+python3 awx/whole_movie.py RUNDIR OUT.mp4 [--fps 30] [--workers 4]
+python3 awx/whole_movie.py RUNDIR --stills DIR [--at T1,T2,..]   # PNG stills
+python3 awx/whole_movie.py RUNDIR --scenes                       # the scenes and their times
+python3 awx/whole_movie.py RUNDIR --check                        # the re-runs compared, no film
+python3 awx/whole_movie.py RUNDIR OUT.mp4 --short                # a short of the run, 30 s
+```
+
+- **The cut, five minutes at most** (`cut_film`): a cold open on the laid
+  copper; where the run's ends are its group's, the group's ends -- its
+  buses, the model and the END it chooses (where a lane leaves its ball and
+  on which layer: its TOOTH at the source, its BERTH at the destination,
+  named on the picture), the search as it ran (below), and the FIELD, every
+  fanout copper of the arrays as laid; then ONE bus end to end -- its ends
+  and the crossings their orders fix, the taut strings, the frame, the solve
+  (CP-SAT's plans, drawn as a braid), the geometry (and the 2-D geometry's
+  cells, points, rounds and a via hopping and sliding, where the loop ran
+  it), the snap, the audit and the lay; then its loop told plainly (each
+  failed round's places short, the round that passed), the negotiation with
+  the other buses, every bus together, and a closing. Every line of the
+  narration is also its scene's caption, every number read from the run's
+  records, and a panel that would list a log shows at most three large
+  numbers instead (a lane's share of the vias and copper among them). The
+  other scenes the stages have (the check, the settled layout, the polish,
+  the result and the coda) are built and left out of the cut.
+- The bus's own stages are OBSERVED: the round's solve, geometry and 2-D
+  geometry are run again in-process under the run's own settings, and the
+  film is refused unless each re-run writes the run's file byte for byte
+  (`--force` films it anyway and says so on screen). `--check` makes that
+  comparison alone and exits 1 when a re-run differs.
+- **Colour is for layers only.** Each copper layer has its colour on the
+  board, in the braid and in the 2-D geometry, the eight apart by lightness
+  as well as hue (F.Cu red, B.Cu blue, In1 pale yellow, In2 teal, In3 mauve,
+  In4 orange, In5 pale sky, In6 violet: every two at least dE 20 apart as
+  seen and under deuteranopia and protanopia simulation). A via is a ring
+  split in the two layers it joins where the scale allows. Everything else is
+  drawn in greys, outlines and shapes: another net's copper one grey, faint;
+  a ball's class by its mark (a bus ball a white ring, another signal's a
+  grey ring, a plane ball a grey dot); couplings, marks of the loop, the
+  phases of the negotiation's clock. The header's legend lists every copper
+  layer of the board in its stack order beside a stack-up strip, the layers
+  the frame draws in their colours and the rest grey; the 2-D geometry draws
+  one layer's cells at a time.
+- **A negotiated bus** (its group's buses routed together, `JOINT_DIR`):
+  its round's first solve is re-run as the bus solved it alone and compared
+  with `solve.solo.json`; a scene of its own then shows the coupled solve's
+  plan for it, the one its loop lays out. Its loop's stages are re-run with
+  the other buses' published lanes on the board, as the chain ran them, and
+  the other buses' copper is drawn under its scenes as the obstacle it was.
+  The film shows the negotiation as well, read from the step's records
+  (`events.jsonl`, the negotiation directory, the coupled solve's report, each
+  bus's summary and the merged board), never run again, on the whole group's
+  board in the left half and its table and clock on the right: every bus on
+  one clock (its fanout, its first solve, its wait for the coupled solve, its
+  loop, its lay and its end), the coupled solve's couplings at their places
+  (the ones the buses' own plans broke, the ones the coupled plan settles,
+  leaves and breaks anew), the other buses laying their copper while the
+  filmed bus's loop runs and, at the end, every bus's copper on the merged
+  board together (the followed bus wider) with each one's numbers as laid.
+- Needs `ffmpeg` (libx264) for the mp4; `--stills` alone writes PNGs.
+
+**With sound** (`--sound`, made by `awx/whole_movie_sound.py`):
+
+```bash
+python3 awx/whole_movie.py RUNDIR OUT.mp4 --sound --workers 4                 # the default voice, kokoro:am_puck
+python3 awx/whole_movie.py RUNDIR OUT.mp4 --sound --voice Samantha            # a macOS `say` voice instead
+python3 awx/whole_movie.py RUNDIR --scenes --sound                            # every line's and effect's time
+python3 awx/whole_movie_sound.py --fetch [kokoro:NAME]                        # the neural voice, ahead of time
+```
+
+- The sound track is three stems: a **narration** of every scene (its own
+  lines, every number in them read from the run's files, as the captions'
+  are), **effects** on what the scenes draw (a plan found, a bound raised, a
+  search round, a lane laid ...), each at the moment it is drawn, and
+  **music**, a slow pad of chords. They are made with numpy and scipy and
+  mixed by `ffmpeg`, with the music ducked under the voice.
+- **The timeline is fitted to the narration.** A line starts at its moment of
+  its scene; where it needs more time than the scene gives it, the scene is
+  slowed up to its next line (or its last frame held), so no line runs into
+  the next line or scene. The film is longer with sound than without. The
+  run's `--scenes --sound` report lists every line and checks that.
+- **The voice.** By default it is the neural Kokoro-82M voice
+  `kokoro:am_puck`; `--voice kokoro:NAME` picks another of its voices. Its
+  first use installs Kokoro (with torch and spaCy, about 1 GB) into a venv of
+  its own under `$XDG_CACHE_HOME` (else `~/.cache`)`/krt_tts`, made by `uv`
+  where there is one (else by a Python 3.10 to 3.12 on the PATH), and fetches
+  the model's weights and the voice from huggingface.co there, once. After
+  that it speaks offline, and the words never leave the machine.
+  `whole_movie_sound.py --fetch` does the install and the fetch ahead of time,
+  for a machine that will film offline. Where the voice cannot be had, the film
+  stops and says how to fetch it. `--voice NAME` with a macOS `say` voice
+  (`say -v ?` lists them, e.g. `Samantha`) needs nothing installed, but only
+  runs on macOS.
+- Without `--sound` the film is unchanged, frame for frame, and none of this
+  is needed.
+
+**The group's search, as it ran.** For a bus step's run on its group's
+field, the film runs the group's ends search again (`group_ends.py`) from its
+recorded inputs (its captures, board and flags in its `run.json`, under the
+settings it ran under, at most four solver workers) and watches it: every
+state it finds is read as the step's own code reads one (each lane's
+two ends and their layers, its change of layer, the model's crossings), with
+the objective split into its terms by the step's own `objective_split`. Its
+solves are bounded by deterministic batches, so the re-run is the run's
+search: `--check` compares its every model and state with the run's
+`checks.jsonl`. It costs a run of the search (28 min for a four-bus group
+on eight layers, whose step took 52), once: the trace is kept in the bus's movie
+directory (`trace_group.json`). The film's search scene and the short draw it
+alike, at the film's framing of the bus: every bus's ends at both arrays,
+the ends each state moved ringed; each lane a straight line from its tooth
+to its berth, its two halves in its ends' layers' colours, a via's ring
+where the model counts a change of layer, a dot where the lines of two
+lanes the model counts crossing cross; and the objective's terms (walled
+balls, plane balls fanned out, lanes changing layer, crossings, runs on a
+plane's layer, ends on a far face, ways round the arrays) counted down.
+
+**The short** (`--short`, 30 s): not the film but a few of the
+run's moments cut tighter -- no narration, no captions, no title or end card,
+something moving in every frame. Every clip is an excerpt of the film, drawn
+as the film draws that stage, and all of them at one framing: the film's own
+of the bus, from its source array to its destination. A cut changes what is
+drawn, never where the camera is. The candidates are the group's search
+(as it ran, drawn as the film draws it, its terms by pictogram: above), the
+taut strings, the solve's plans, the 2-D geometry's rounds, the snap and,
+always last, the lay (a single-ended lane coming in twice as fast as a
+pair's), after a hook of two beats on the copper as laid. The solve's plans
+are drawn on the lanes' own taut strings, each plan's layers and changes
+along them (the frame's slots and references, which the film draws over its
+braid, follow the frame's rings round the destination). A stack-up strip
+with no names shows the layers each frame draws. Which of them play, and for
+how long, is read from the run's own
+records (the states, rounds, strings and plans it kept), so a run gives the
+same short every time. Its sound is music and effects only
+(`whole_movie_sound.short_score`): the film's own music voice, a chord to a
+clip over a slow pulse the cuts fall on, and the film's own effects (a plan
+found, a via moving, a lane laid, a stage's bell at a cut), the mix brought
+to -14 LUFS with its true peak at -1 dBTP (`mux(lufs=...)`, ffmpeg's
+loudnorm). `--scenes` and `--stills` work on it as on the film.
+
 ## Orphan Stub Checker (`check_orphan_stubs.py`)
 
 Detects trace endpoints that end without a proper connection point (via or pad).
@@ -2198,6 +2346,11 @@ Options:
                         outer-layer flood hint the plane-mapping skill reads
   --design-rules, -r    Show net-class clearance/track/via/diff-pair rules
                         and the CLI flags to pass them to the routing tools
+  --route-groups, -g    When a .kicad_dru clearance rule keeps groups of nets
+                        apart, the route.py steps that route them separately,
+                        in order, each with its --nets (one call routing every
+                        net prices each obstacle at the widest clearance any of
+                        them needs, walling in nets the rule does not bind)
   --top, -t N           Show top N most-connected nets (default: 10)
   --pattern GLOB        With --component: filter nets by glob pattern
   --fab-tier, --fab-overrides  The fab tier the manufacturing floor is read from
@@ -2643,7 +2796,10 @@ still replay.
   clear pose of its own, named on the `Moved to make room` line (result key
   `made_room`, #1681). Quarter-turn rotations are tried unless `--no-rotate`;
   `--beneath-only` moves only the passives under a BGA's package and keeps
-  them there.
+  them there. `--near REF ...` moves the passives near those parts instead of
+  the BGAs' (each part's own box the region a passive is near, nothing held
+  beneath): the bus step's way of moving a QFN's decoupling cap off a pad's
+  only escape.
 - **What a move may not do.** A part with a track of its own net
   DEAD-ENDING on one of its pads -- an end on the pad's copper that no other
   segment and no via of the net shares -- is not moved: the track would stay
@@ -2734,6 +2890,43 @@ to make, and runs each step as its own process in `<output>.autoroute/`:
    boards, where the pour is an outer layer the signals share. Rails are the nets
    `list_nets.find_power_nets` names, and nets carrying power pins
    (`power_in`/`power_out`) of two or more parts that are not a diff pair.
+2a. **Buses (experimental, with `--bus-step`)**: the default is
+   `routing_defaults.BUS_STEP`, which main ships off and the Autorouter tab's
+   *Bus step* box reads too. Off, every array is fanned out as in step 3. On,
+   on a board with a ball array
+   (`route_bus.is_array`), the buses the bus step finds at the chain's sizes
+   (`route_bus.bus_plan`, what `awx/route_bus.py --find` prints: a ball array
+   to another ball array sharing 8 nets or more, or to a row part no track
+   passes between the pads of) are routed whole by `awx/route_bus.py` in one
+   call on the poured board, before any other fanout, as the
+   `/plan-pcb-routing` skill's bus step does: `--inproc` at the step's default
+   rounds (`routing_defaults.BUS_ROUNDS`, 2; on the ball lattice, the
+   step's default ends, a group runs one round whatever it says), the
+   chain's clearance ceiling and track for the lanes and the escapes, and the
+   fine via when one of the bus's arrays is at 0.65 mm or finer (the via the
+   fanout's first rung would take), else the working via. The step plans each
+   bus's lane order, layers, vias and both ends' fanout together, serves every
+   ball of its arrays, and hands the lanes on protected (#521) and locked. It
+   is kept when it laid copper on an array it serves, nothing on the board it
+   hands on refuses it -- graded by the chain after the group's buses are
+   merged and the step's repairs and ties are done: every bus's process exited
+   0 and named its nets, and the board has no violation the board before it
+   had not. The step's own nets (each bus's, routed or put back) that board
+   still has open are named in the step's result and decision, not refused:
+   the route step joins them, as it joins every one the step leaves on the
+   test boards, which a fanout of the arrays would not; a ball its own far
+   grade reads walled in is said too. And that board must rank no lower than
+   the board before it (open nets, then violations); otherwise, as
+   for a failed step, the chain goes on from the board before it and the
+   arrays are fanned out as usual -- the chain the switch would run off. With
+   `--board-rules` it routes at the widest clearance a net class declares for
+   a net with a pad on the ball arrays, since it lays every lane at one
+   clearance, so every class keeps its own in the project it ships (a lane
+   that comes near a wider class elsewhere is a violation the keep test
+   refuses); otherwise at the chain's clearance as a ceiling, every class
+   clamped to it as on the route steps. It needs `ortools`: without it the plan's
+   bus row says so, with the `pip install` line, and the chain runs without
+   the step. A board where it finds no bus plans no bus step.
 3. **Fanout**: the part's shape is read from its copper pads, in its own
    frame, one land per pin, with each exposed pad set aside together with the
    pads under it, and each marker (a net-less pad unlike the part's commonest
@@ -2752,6 +2945,8 @@ to make, and runs each step as its own process in `<output>.autoroute/`:
    form neither shape (a mezzanine aside), a through-hole part other than a PGA, and any
    connector, socket, header or magnetics by footprint name
    (`autoroute.NOT_FANOUT_NAMES`) is not fanned out. Plane nets are excluded.
+   An array the kept bus step laid copper on is not fanned out again, and
+   every fanout also excludes the nets the bus step handed on protected.
    A part that drops escapes or leaves grazes at the first size rung is
    retried at the fab floor, as the skill retries a fanout at the
    manufacturing floor (its writeback then puts the floor into the project
@@ -2760,7 +2955,12 @@ to make, and runs each step as its own process in `<output>.autoroute/`:
    attempt that escaped most, then grazed least (`drc_grazes`, less what the
    decap step clears, #1685).
    BGA escapes take the same layer costs as the route step.
-4. **Decaps**: `place_fanout_clearance.py` once, after the fanouts. A 2-pad
+4. **Decaps**: `place_fanout_clearance.py` once, after the fanouts. After a
+   kept bus step it moves only the parts by the ball arrays the chain itself
+   fanned out (`--near`), and does not run when the bus step served every
+   ball array: the parts by an array the bus step served stay where its
+   escapes and its walled-ball check left them (moved, a signal resistor
+   pulled toward its own net's ball sealed another net's escape). A 2-pad
    C/R/FB part it leaves shorted to a BGA's fanout copper (a `short: true`
    pad-via or pad-segment item of `check_drc`, the copper on a net of that
    BGA's balls) is held in a re-fan of that BGA from the board it was fanned
@@ -2769,7 +2969,8 @@ to make, and runs each step as its own process in `<output>.autoroute/`:
    `place_fanout_clearance.py` runs again. The board with fewer shorts, then
    fewer dropped escapes, is kept; a dropped ball is routed from the bare ball
    by the route step (#1521).
-5. **Diff pairs**: name-detected pairs routed first with `route_diff.py`. A
+5. **Diff pairs**: name-detected pairs routed first with `route_diff.py`, but
+   for a pair the bus step handed on routed. A
    pair net the step leaves in a track or via DRC violation (by `check_drc`,
    against the board before the step) is ripped and routed again on its own with
    `route.py --force-reroute`, single-ended, named exactly where that name
@@ -2787,11 +2988,18 @@ to make, and runs each step as its own process in `<output>.autoroute/`:
    are rippable, so the stubs it left do not block their partners. The first
    pass keeps signals off the planes; up to two further passes on the result
    may cross them at 3.0 (`autoroute.PLANE_FALLBACK_COST`), so a plane carries
-   only what could not route without it. While nets stay open, the whole step
+   only what could not route without it. After a kept bus step every step
+   prices the planes at 3.0, the first pass too (`autoroute.costs_after_bus`):
+   the bus step's lanes cross the planes, and it hands on balls whose only way
+   out does. While nets stay open, the whole step
    is routed again from the board it started on at each narrower size rung
    (`route_floor`, with passes of its own), the skill's
    congestion escalation; a narrower rung ships only when it ranks above the
-   best board so far.
+   best board so far. When the board's `.kicad_dru` keeps groups of nets
+   apart (`list_nets.py --route-groups`), each pass is one `route.py` call
+   per group, each from the board the one before laid (`route`, `route_g2`,
+   ... under the pass's row), its router iterations summed for the effort
+   budget and the pass graded and kept as one.
 
 A step that fails is skipped and the chain continues from the last good board.
 
@@ -2803,6 +3011,16 @@ first: fewer open nets, then fewer violations at the same open count, so a
 pass that closes nets at the cost of new violations is kept and its grade says
 so. The first pass that is not kept ends the passes, and a tie keeps the
 earlier board.
+
+Two variables of the environment change the passes after a rung's first;
+each is off unless set, and with neither set the chain is as described above:
+
+- `KICAD_AUTOROUTE_LATER_RIP=1` -- such a pass may rip any copper the passes
+  before it laid (`--rip-existing-nets '*'`: the pattern never selects a
+  protected net nor locked copper, and a ripped net's copper comes back if its
+  reroute fails).
+- `KICAD_AUTOROUTE_LATER_ITERATIONS=N` -- such a pass searches from a budget
+  of N iterations (`--max-iterations N`).
 
 The board's recorded floors are the ones its project ships with, so a DRC
 count is only as strict as those (#2060). A net a step narrowed below its
@@ -2844,7 +3062,9 @@ Options:
                      later route passes may cross them, at 3.0; a positive
                      price lets every step cross them (the plan-pcb-routing
                      skill's route step uses 3.0), trading reference integrity
-                     for routability.
+                     for routability. After a kept bus step, whose lanes cross
+                     the planes, a negative price is 3.0 in every step that
+                     follows.
   --board-rules      Route to the board's own declared rules: its Default
                      net class's clearance, track width, via and diff-pair
                      gap/width, each held at its Board Setup minimums (the via
@@ -2858,7 +3078,14 @@ Options:
                      instead of the standard tier with the floor below it
                      (#1522). Not with --board-rules.
   --keep-placement   No step moves a part: the decap step, which moves
-                     decoupling caps off the fanout copper, is not run.
+                     decoupling caps off the fanout copper, is not run, nor
+                     the bus step (--bus-step), which moves the parts by
+                     its arrays.
+  --bus-step, --no-bus-step
+                     EXPERIMENTAL: on a board with a ball array, route the
+                     buses the bus step (awx/route_bus.py) finds whole, after
+                     the planes and before every fanout (step 2a). Default:
+                     routing_defaults.BUS_STEP, which main ships off.
   --write-fill       Write the shipped board with its zones filled by KiCad's
                      own ZONE_FILLER (needs KiCad's python), so it reads no
                      phantom plane opens when opened or graded before a
@@ -2880,9 +3107,9 @@ follow it (the plugin's Autorouter sub-tab reads nothing else):
 | Line | When | What it carries |
 |------|------|-----------------|
 | `AUTOROUTE_ANALYSIS` | first | everything `analyze()` read off the board, including where the rules came from (`rules_source`), why each part is fanned out (`fanout_why`) and why the larger ones are not (`not_fanned`), and the grounds and rails it found |
-| `AUTOROUTE_PLAN` | after the analysis | the design rules and `rules_why`, planes, parts, pairs, power nets, and `steps`: one `{tag, tool, what, why, optional}` row per step it means to run; an optional row runs only if what comes before calls for it |
-| `AUTOROUTE_STEP` | each step start and end | `state` `running`, then `done` or `failed` (one of each per step run), or `skipped` with its `reason` for a planned step that never ran. An ending carries `seconds`, `rc`, a one-line `result`, the step's own `summary` (escapes, caps moved, pairs routed, routed/failed/vias), the `cmd` and `log`, a route pass's `grade` (open nets, real DRC) and whether it was `kept`, and on failure `error_tail`, the last lines of its log. A step the plan did not list (a fanout's next rung, a re-fan, the pair re-route) names its planned row as `parent` |
-| `AUTOROUTE_DECISION` | when the chain chooses | `{tag, kept, why}`: the fanout rung kept, a re-fan or a route pass kept or not, the pair nets ripped or re-routed |
+| `AUTOROUTE_PLAN` | after the analysis | the design rules and `rules_why`, planes, parts, pairs, power nets, and `steps`: one `{tag, tool, what, why, optional}` row per step it means to run; an optional row runs only if what comes before calls for it (a later route pass, or the fanout of an array the bus step serves). On a board with a ball array, `bus`: `buses` and `not_taken` (`{src, dest, nets, why}` each), the `arrays` the step serves, its `via`/`drill`, and `missing` (what it lacks, with the install line) or `error` when it cannot run |
+| `AUTOROUTE_STEP` | each step start and end | `state` `running`, then `done` or `failed` (one of each per step run), or `skipped` with its `reason` for a planned step that never ran. An ending carries `seconds`, `rc`, a one-line `result`, the step's own `summary` (each bus's exit, lanes, vias, copper and walled balls, escapes, caps moved, pairs routed, routed/failed/vias), the `cmd` and `log`, a route pass's `grade` (open nets, real DRC) and whether it was `kept`, and on failure `error_tail`, the last lines of its log. A step the plan did not list (a fanout's next rung, a re-fan, the pair re-route) names its planned row as `parent` |
+| `AUTOROUTE_DECISION` | when the chain chooses | `{tag, kept, why}`: the bus step kept or not (with the arrays it `served` and the nets it handed on `protected`), the fanout rung kept, a re-fan or a route pass kept or not, the pair nets ripped or re-routed |
 | `AUTOROUTE_SUMMARY` | last | the shipped step (`final_step`, `final_tag`), `output`, `open`, `open_nets`, `drc`, `drc_items`, what the `drc` count is not (`relaxed_rules`, `ungraded_rules`, `ungraded_rule_names`, #2060), `seconds`; with `error` when nothing shipped |
 
 `KRT_AUTOROUTE_FAIL_STEPS` (step tags, comma separated) makes those steps run

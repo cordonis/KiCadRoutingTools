@@ -314,7 +314,10 @@ and as route.py's in-run finalize: its region joins and the KiCad oracle's welds
 route with the plane net's regions blocked, a width upgrade or sub-grid via nudge
 that would reach into one is refused (`check_drc.copper_keepout_gate`, which
 also judges plain rule areas), and its pad taps refuse a site or trace inside
-one. The run ends with an audit of the board it ships: bound-net
+one. The route step's plan (`KICAD_PLAN_TOGETHER`, below) honours them as
+the search does: its routes and its supply pads' vias are found with the
+regions that bind their net closed, and none is kept with copper inside one.
+The run ends with an audit of the board it ships: bound-net
 copper inside a region (from a path that does not stamp the region, such as a
 post-route pass, or already in the input) is printed and reported as
 `net_keepouts` in `JSON_SUMMARY` / `--json-out` and the GUI's results (`[]` =
@@ -1025,6 +1028,7 @@ See [Power Net Analysis](power-nets.md) for automatic detection, AI-powered anal
 | `--direction-preference-cost` | 250 | Penalty for a move off the layer's preferred direction (layers alternate horizontal / vertical, horizontal on top; 0 = off). `route.py`, `route_diff.py` |
 | `--max-ripup` | 3 | Max blockers to rip up at once during rip-up and retry |
 | `--quick [LEVEL]` | 0 (off) | Route to judge, not to ship. `--quick` (level 1), a placement review's first round: the main pass only, without the net rescue, the terminal escalation, the plane finalize and the reconciliation laps; what stays open and what costs most names what to move (`py_tools/route_review.py`). `--quick 2`, the seed judge: also skips every pass that only polishes copper for shipping (the cleanup's graze, cycle and neck passes, smoothing, the seam re-asks, the plane-fragility field, the late collapse and sweeps, the final re-grade, the improvement gate, the via-protection stamp), about half the time of level 1. `route_diff.py --quick 2` skips the cleanup polish, the seam re-asks and the plane-fragility field; level 1 changes nothing there. The board is a diagnosis, not one to ship, and `route.py`'s JSON_SUMMARY says so (`quick`: level and skipped stages) |
+| `--defer-audits` | off | `route.py`, for every route step of a chain but the last: skip the end-of-run passes that only report (the final re-grade, the pour-cut, pad-contact and keep-out audits, the tap-via census) and leave them to the next route step run without the flag, which runs them once over the whole board. Copper-changing passes and the improvement gate still run. See [deferred-audits.md](deferred-audits.md) |
 | `--ripup-abandon-metric` | `stranded` | `route.py`: keep-retry vs abandon rule for multipoint tap rip-ups (see [rip-up-reroute.md](rip-up-reroute.md#abandon-metrics)) |
 | `--ripup-blocker-select` | `count` | Which blocker the rip-up ladder rips first: `count`, `near-target`, `bidir`, `mincut` or `cost` (see [rip-up-reroute.md](rip-up-reroute.md#blocker-selection-algorithms)). `route.py`, `route_diff.py`, `route_planes.py`, `repair_planes.py` |
 | `--routing-clearance-margin` | 1.0 | Diff pairs only (a pair the run routes or restores): multiplier on the track-to-via distance that sets the P/N via offset and the centerline's via keep-out (1.0 = minimum DRC). Single-ended tracks and vias do not read it |
@@ -1052,10 +1056,82 @@ See [Rip-Up and Reroute](rip-up-reroute.md) for how failed routes trigger rip-up
 | `--swappable-nets` | - | Glob patterns for nets whose targets may be swapped (e.g. `'*DATA_*'`, `'rx1_*'`) |
 | `--crossing-penalty` | 1000.0 | Penalty for crossing assignments in target swap optimization |
 | `--schematic-dir` | - | Directory of `.kicad_sch` files to update with the pad swaps made (default: no schematic update) |
-| `--smoothing` / `--no-smoothing` | on | `route.py`: collapse grid-A* staircase micro-jogs into octolinear shortcuts (#536). `KICAD_SMOOTH_ROUTE=0/1` overrides either way |
+| `--smoothing` / `--no-smoothing` | on | `route.py`: collapse grid-A* staircase micro-jogs into octolinear shortcuts (#536). A staircase whose shortcut would split another net's pour so that pads it joined fall apart is kept as routed (`pour_guard.PourSplitCheck`, read on KiCad's fill of the run's board). `KICAD_SMOOTH_ROUTE=0/1` overrides either way |
 | `--keep-input-copper` | off | Treat the input file's own copper as read-only in the post-route cleanup: no pass removes or rewrites it, only this run's copper, including stubs of nets this run failed to route. For chains whose earlier steps author copper (fanout stubs, hand routes) a later step must see verbatim. Off: dead input stubs on in-scope nets are swept (#84) |
 
 The options above are on both `route.py` and `route_diff.py` unless marked.
+
+**Planning the nets together (opt-in, `KICAD_PLAN_TOGETHER=1`).** Routed one after another, each net takes the way
+that is best for it alone, and on a crowded board the ways close regions on one another: each net routes alone, and
+together some stay open whatever the order. With the variable set, `route.py` first finds whole routes for the run's
+signal nets with one another in view (`py_router/plan_together.py`): every net's route is priced for the ground it
+shares with the others' and found again while it shares any, the price of sharing rising round by round, until the
+routes stand clear of one another. The plan reads a via's keep-out one way, whichever net the via is of: a place at
+exactly the reach -- a track there stands exactly the clearance off the via -- is open, so a track takes the way
+between two vias two reaches apart (the router's own search reads a via a quarter of a grid step wider, for its
+diagonal steps). A route is found a leg at a time: a later leg rides the vias of the legs before it
+(a barrel joins every layer) and lays none within the drill hole-to-hole floor of one, and a route whose own vias
+stand closer than that floor as drawn is left to the search. Each net the plan routes is then laid by its plan in
+place of a search, ahead of the nets left to the search, and is not ripped for one of those. A net with a pour, a width or a clearance of its own
+is not planned; nor is a net whose plan ends on ground another route keeps. A net of more than six pads is asked once
+the other routes stand, each of them a wall to it: it takes free ground alone, so no route that stands is moved, and
+a leg with no way but across a route is left to the search (`Plan: N signal(s) of many pads ... asked once the other
+routes stand`). No such net is asked with `KICAD_PLAN_MAX_PADS` set. A route that
+reaches some of its net's pads and has no way to the rest is kept for those it reaches: laid before the run routes
+anything, the net then finished by the search first among the nets searched and held as the planned ones are
+(`Plan: ... N laid as far as its route reaches, the search's to finish`). The plan holds
+the keep-outs that bind some nets and not others as the search does (the net-filtered keep-outs above, an edge
+connector's finger strip and contact fingers, a net's own edge floor): each of its searches runs with the regions
+that bind its net closed, by the call the router's own search of that net makes, and what it keeps is judged once
+more as drawn by the audit the run ends with -- a route with copper inside a region closed to its net is left to
+the search (`left to the search: N inside a keep-out that binds the net, as drawn`), a supply pad's via to the plane
+step. A net a `.kicad_dru` rule keeps off a layer, and a net a keep-away rule prices, are not planned: the search
+holds those two, the plan does not. A net left to the search keeps its SHORT JOINS clear all the same: two of its
+bare pads (no copper of the net on either yet) within 2 mm of each other on one layer, joined by the tree of its
+shortest ways, have the straight way between them priced as a lane's copper is, so the plan's routes and supply
+vias go round it where they can (`short_joins`; laid across it, a supply pad's via fenced a pad off its neighbour
+and the net shipped open). The run prints
+`Plan: N of M net(s) routed by a plan made of them together`. Off by default. Three more variables serve a step
+that runs the plan for its own ends, as the bus step does: `KICAD_PLAN_MAX_PADS` (the most pads a planned net may
+have), `KICAD_PLAN_ROUNDS` (the plan's rounds), and `KICAD_PLAN_ONLY=<file>` (the plan's report -- the nets planned,
+those with no way, those left on another's ground, under `ways` the way found for each net, its legs' corners
+`[x, y, layer]`, and under `taps_boxed` the supply pads it found no place for a via, `NET at REF.PAD`, with
+`KICAD_PLAN_TAPS` -- written there as JSON, and the run ended before it routes anything). `KICAD_PLAN_TAPS` (opt-in, default 0) plans the supply pads' vias with the routes: a piece of a poured
+net's copper among the run's nets that no via or plated hole joins to its pours is a route of the plan too, from the
+piece to a layer its net pours on within 1 mm of its pad (or to a via of the net there), so a pad's via and a signal
+give way to one another before either is laid. `1` asks it of the pads on no layer their net pours on; `2` too of a
+net poured on an inner layer and an outer one, its inner layers alone. The run prints `Plan: N of M supply pad(s)
+with no via given one by the same plan`; the vias it keeps are laid before the run routes.
+
+`KICAD_PLAN_TAPS_CUT` (opt-in, default 0, with `KICAD_PLAN_TAPS`) adds the supply pads the plan's own routes
+strand. A pad on a layer its net pours on is left to that pour, and the routes laid across the pour can part the
+pad's ground from the rest; the plane step then finds the pad on an island when every route stands, and a via for
+it means taking a route up, which could not always be put back -- the board shipped with a signal open for a supply
+pad. With the variable set the plan judges its own routes after its rounds, by the plane step's reading of the
+fill, and runs its rounds again from what it gives, a pass at a time:
+
+- `1` -- an island of pads the pour joined before the plan, with no via and no place left for one that keeps the
+  spacing from every route, is given a via to another layer its net pours on (an inner one first), and the routes
+  give way to it. An island that has such a place is left to the router's search, as without the plan.
+- `2` -- also an island no pour joined before the plan (a pad an earlier step left with a stub and no via).
+- `3` -- the same, read off the fill that is sure to be made (no channel thinner than the fill's least width
+  credited), and three more: a via the plan gave a pad that the plan's own routes then fenced off its pour (a
+  track either side of it on the pour's own layer) is found again outside them; a pad of a net with one pour,
+  which has no other layer to take a via to, is given copper of its own layer to the pour beyond the cut or to the
+  other copper of its net; and a via may land on any piece of its net's pour that two or more of the net's pads
+  stand over, not on the largest alone (a pour in two large pieces left the pads over the second with no via).
+  Such a piece is itself joined to the pour's main body by the plan: a route from the net's copper standing in the
+  piece to the main body, or to copper of the net standing in one, negotiated with the signals as a pad's via is
+  (`Plan: N of M piece(s) of a pour off its main body joined to it by the same plan`; a join is named
+  `NET at PART.PAD piece`).
+
+The run prints `Plan: pass K over the pads not joined with the plan's routes laid: ...` for each pass. A pass
+after the first ends once 8 of its rounds have left no fewer routes on shared ground than the pass before it left
+(the first pass's own limit is 25 rounds with no fewer than its fewest): the vias a pass is for give way in its
+first rounds, and the routes the first pass could not settle are left to the search as they were.
+`KICAD_PLAN_TAPS_PADS="PART.PAD, PART.PAD"` names pads outright: each has its copper from the plan's first round.
+It is what a second run of the same step is given for the pads the first left stranded after all its routes, the
+search's too, which the plan cannot foresee.
 
 ### Proximity Penalty Options
 

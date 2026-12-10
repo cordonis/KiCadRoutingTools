@@ -307,6 +307,58 @@ def persist_lap_history(pro_path: str, history: Optional[list],
         return False
 
 
+def persist_deferred_audits(pro_path: str, record: Optional[dict],
+                            verbose: bool = True, board=None) -> bool:
+    """The audits route steps deferred to the chain's last route step
+    (deferred_audits.KEY), REPLACING the previous record: a deferring step
+    built it from that record plus its own, and the step that ran the owed
+    audits hands {} -- which removes the key. None is a no-op (the step
+    neither deferred nor ran anything owed). FILE (``board`` None) into the
+    project, LIVE into the live board's records, as persist_lap_history."""
+    if record is None:
+        return False
+    from deferred_audits import KEY
+    value = json.loads(json.dumps(record))
+
+    def _apply(ns):
+        if (ns.get(KEY) or {}) == value:
+            return False
+        if value:
+            ns[KEY] = value
+        else:
+            ns.pop(KEY, None)
+        return True
+    try:
+        if board is not None:
+            changed = tool_records.update_live_namespace(board, _apply)
+        else:
+            if not pro_path or not os.path.isfile(pro_path):
+                if value and verbose:
+                    print("  WARNING: the deferred audits could not be "
+                          "recorded (no .kicad_pro beside the output): no "
+                          "later step will know it owes them")
+                return False
+            proj = tool_records.load_project(pro_path)
+            changed = _apply(proj.setdefault(PRO_NAMESPACE, {}))
+            if changed:
+                tool_records.stamp_revision(proj)
+                with open(pro_path, 'w', encoding='utf-8') as f:
+                    json.dump(proj, f, indent=2)
+        if changed and verbose:
+            if value:
+                print(f"  Deferred audits recorded for the chain's last "
+                      f"route step: {value['steps']} step(s), "
+                      f"{len(value['nets'])} net(s) to re-grade")
+            else:
+                print("  Deferred audits: record cleared (run by this step)")
+        return changed
+    except Exception as e:
+        if verbose:
+            print(f"  WARNING: the deferred-audits record was not written "
+                  f"({type(e).__name__}: {e})")
+        return False
+
+
 def persist_protected_nets(pro_path: str, mapping: Dict[str, str],
                            verbose: bool = True, board=None) -> bool:
     return _persist_map(pro_path, PRO_KEY, mapping,
@@ -774,6 +826,25 @@ def rip_refusal(pcb_data, net_id: int, context: str = "in-run rip ladder",
     return None
 
 
+#: The reason of a net the run routed by a plan made of its nets together
+#: (plan_together): the plan is one consistent set, so no ladder of the run
+#: rips one net of it for another. It lives in the run's memo alone
+#: (protect_planned), never in the project, and naming the net in --nets --
+#: which is how the run came to route it -- does not lift it.
+PLANNED = 'planned'
+
+
+def protect_planned(pcb_data, name: str, on: bool = True) -> None:
+    """Mark (or unmark) a net as routed by the run's plan, for the run's own
+    rip ladders (rip_refusal). A net the board already protects keeps its
+    own reason."""
+    m = cached_protection_map(pcb_data)
+    if on:
+        m.setdefault(name, PLANNED)
+    elif m.get(name) == PLANNED:
+        del m[name]
+
+
 def in_run_rip_reason(pcb_data, name: Optional[str]) -> Optional[str]:
     """rip_refusal's rule for one net name, without recording it: the reason
     an in-run ladder must not rip the net's routed result, or None."""
@@ -784,7 +855,48 @@ def in_run_rip_reason(pcb_data, name: Optional[str]) -> Optional[str]:
         reason = _cached_project_reasons(pcb_data).get(name)
     if not reason:
         return None
-    if reason != 'locked' and name in rip_override_names(pcb_data):
+    if reason not in ('locked', PLANNED) and name in rip_override_names(pcb_data):
+        return None
+    return reason
+
+
+#: The bus step's record of a net it tapped or poured, not routed as a member:
+#: its lanes are locked copper ('locked' wins in the map), and a router bus's
+#: members carry 'router bus'.
+BUS_TAPPED = 'bus'
+
+
+def exchange_refusal(pcb_data, net_id: int) -> Optional[str]:
+    """Why a TRANSACTION must leave `net_id`'s routes of this run where they
+    stand, or None.
+
+    A transaction is a failed join that asks another net's route of this run
+    to move out of its way, and keeps the move only if both nets end joined:
+    the rescue's gap exchange (net_rescue) and the cut-piece repair of a pour
+    (pour_cut_exchange). It takes only copper this run laid, never the copper
+    the step was handed, nor locked or held copper.
+
+    Stricter than rip_refusal: a reason lifts only where the net's route is
+    still one the run may draw again --
+      - PLANNED (the run's plan kept the route): lifted;
+      - BUS_TAPPED on a net with a pour: a net the bus step tapped or poured
+        without routing it as a member (the bus step's own copper of it is
+        input copper, which no transaction takes): lifted;
+      - every other reason refuses: 'locked' (a bus lane, or the user's
+        lock), 'router bus', a routed diff pair or match group, a held
+        `sense:` group, any user reason, and BUS_TAPPED on a net with no
+        pour. No exact-name override lifts any of them."""
+    net = pcb_data.nets.get(net_id) if pcb_data is not None else None
+    if net is None or not net.name:
+        return 'unknown net'
+    # (a net this very step matched -- length or time, or a routed pair -- is noted here and written to the project
+    # only at the step's end: its meanders are as much the match as the project's record would be)
+    reason = _notes.get(PRO_KEY, {}).get(net.name) or cached_protection_map(pcb_data).get(net.name)
+    if not reason or reason == PLANNED:
+        return None
+    from kicad_parser import pour_zones
+    if reason == BUS_TAPPED and any(
+            z.net_id == net_id for z in pour_zones(getattr(pcb_data, 'zones', None) or ())):
         return None
     return reason
 

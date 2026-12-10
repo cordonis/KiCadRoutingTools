@@ -42,7 +42,7 @@ from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import kicad_locate
 from kicad_quiet import QUIET_WX_SOURCE
-from swig_compat import patch_swig_iterators as _patch_swig_iterators
+from swig_compat import patch_swig_iterators as _patch_swig_iterators, pcbnew_env
 
 # #795: repin_netcodes_from_file() walks board.GetTracks() in the pcbnew
 # subprocess, which imports THIS module -- so the alias must be restored here
@@ -264,14 +264,14 @@ def find_kicad_python() -> Optional[str]:
         # `cand is sys.executable` LITERALLY -- a path DERIVED from sys.prefix
         # (the GUI case, see _this_interpreter) is a reconstruction, so it
         # gets probed like any other candidate rather than trusted.
-        if cand and cand == sys.executable and 'pcbnew' in sys.modules:
+        if cand and cand == sys.executable and sys.modules.get('pcbnew') is not None:
             found = cand           # the GUI plugin on a python-exe front
             break
         if not os.path.isfile(cand):
             continue
         try:
-            if subprocess.run([cand, '-c', 'import pcbnew'],
-                              capture_output=True, timeout=120).returncode == 0:
+            if subprocess.run([cand, '-c', 'import pcbnew'], capture_output=True, timeout=120,
+                              env=pcbnew_env()).returncode == 0:
                 found = cand
                 break
         except Exception:
@@ -634,7 +634,7 @@ def refill_islands_ex(board_file: str, timeout: int = EXACT_FILL_TIMEOUT,
         # for the net re-pin (LoadBoard flips netcodes over stale fills).
         r = subprocess.run([kpy, script, staged, filled,
                             os.path.dirname(os.path.abspath(__file__))],
-                           capture_output=True, text=True, timeout=timeout)
+                           capture_output=True, text=True, timeout=timeout, env=pcbnew_env())
         if 'REFILL_OK' not in (r.stdout or '') or not os.path.isfile(filled):
             _why = (r.stderr or '').strip()[-200:]
             if verbose:
@@ -735,7 +735,7 @@ def write_filled_board(board_file: str, dst_file: str,
         filled = os.path.join(tmpdir, stem + '_filled.kicad_pcb')
         r = subprocess.run([kpy, script, staged, filled,
                             os.path.dirname(os.path.abspath(__file__))],
-                           capture_output=True, text=True, timeout=timeout)
+                           capture_output=True, text=True, timeout=timeout, env=pcbnew_env())
         if 'REFILL_OK' not in (r.stdout or '') or not os.path.isfile(filled):
             _why = (r.stderr or '').strip()[-200:]
             if verbose:
@@ -1224,15 +1224,24 @@ def exact_unconnected(board_file: str, net_names=None, pcb_data=None,
 
     # Debris sweep on every other net with copper: pad-less components.
     from kicad_oracle import _net_track_components
+    # Each net's copper in board order, bucketed once: the sweep reads the
+    # board and moves nothing, and a scan of every track per net was the
+    # sweep's own cost on a board of many nets.
+    segs_of: Dict[int, list] = {}
+    for s in pcb_data.segments:
+        segs_of.setdefault(s.net_id, []).append(s)
+    vias_of: Dict[int, list] = {}
+    for v in pcb_data.vias:
+        vias_of.setdefault(v.net_id, []).append(v)
     for nid, net in pcb_data.nets.items():
         if not net.name or net.name in names:
             continue
-        segs = [s for s in pcb_data.segments if s.net_id == nid]
-        vias = [v for v in pcb_data.vias if v.net_id == nid]
+        segs = segs_of.get(nid, [])
+        vias = vias_of.get(nid, [])
         if not segs and not vias:
             continue
         pads = pcb_data.pads_by_net.get(nid, [])
-        comps = _net_track_components(pcb_data, nid)
+        comps = _net_track_components(pcb_data, nid, net_copper=(segs, vias))
         comp_of_seg, comp_of_via, csegs, cvias, _cl2 = comps
         if not comp_of_seg and not comp_of_via:
             continue
