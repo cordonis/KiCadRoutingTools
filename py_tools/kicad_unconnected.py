@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Authoritative unconnected-item count via kicad-cli DRC (--refill-zones).
+"""Authoritative unconnected-item count via kicad-cli DRC after a zone refill
+(--refill-zones on KiCad 10; on KiCad 9, whose kicad-cli has no such flag, a
+pcbnew refill of a staged copy first).
 
 The oracle cross-check for `check_connected.py`: our fill validator credits
 plane connections through pour islands that KiCad's fill (min-width pinch +
@@ -46,6 +48,7 @@ import _path  # noqa: F401  (#522: makes ../py_router importable)
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,7 +66,7 @@ def find_kicad_cli():
 
 
 def kicad_unconnected(board_path: str, keep_json: str = None):
-    """Run kicad-cli DRC with zone refill; return (count, items, err).
+    """Run kicad-cli DRC on a freshly refilled board; return (count, items, err).
 
     count is None on failure (err says why). items are the raw
     ``unconnected_items`` dicts from the JSON report."""
@@ -76,14 +79,28 @@ def kicad_unconnected(board_path: str, keep_json: str = None):
         tmp = tempfile.NamedTemporaryFile(suffix='.json', delete=False)
         out_path = tmp.name
         tmp.close()
+    stage_dir = None
     try:
+        # KiCad 9's kicad-cli has no --refill-zones and its DRC does not refill:
+        # a staged copy is refilled through pcbnew instead (the board itself is
+        # never written)
+        from kicad_oracle import (kicad_cli_refills_zones, stage_board_copy,
+                                  refill_for_drc, cli_failure_line)
+        drc_board = board_path
+        if not kicad_cli_refills_zones(cli):
+            drc_board, stage_dir = stage_board_copy(board_path)
+            if stage_dir is None:
+                return None, [], 'could not stage a copy of the board to refill'
+        refill_args, why = refill_for_drc(drc_board, cli, timeout=600)
+        if refill_args is None:
+            return None, [], why
         r = subprocess.run(
-            [cli, 'pcb', 'drc', '--refill-zones', '--format', 'json',
-             '-o', out_path, board_path],
+            [cli, 'pcb', 'drc', *refill_args, '--format', 'json',
+             '-o', out_path, drc_board],
             capture_output=True, text=True, timeout=600)
         if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
             return None, [], f'kicad-cli produced no report (rc={r.returncode}: ' \
-                             f'{(r.stderr or r.stdout).strip()[:120]})'
+                             f'{cli_failure_line(r)})'
         with open(out_path, encoding='utf-8') as f:
             data = json.load(f)
         items = data.get('unconnected_items', []) or []
@@ -93,6 +110,8 @@ def kicad_unconnected(board_path: str, keep_json: str = None):
     except Exception as e:
         return None, [], f'{type(e).__name__}: {e}'
     finally:
+        if stage_dir is not None:
+            shutil.rmtree(stage_dir, ignore_errors=True)
         if tmp is not None:
             try:
                 os.unlink(out_path)

@@ -74,6 +74,9 @@ _ALLOWED = {
     '_CLI_VERSION_CACHE': 'the version string a kicad-cli BINARY prints, keyed '
                           'on its path (#1432) -- a fact about the install, '
                           'never about a board',
+    '_REFILL_FLAG_CACHE': 'whether a kicad-cli BINARY takes --refill-zones, '
+                          'keyed on its path -- a fact about the install, '
+                          'never about a board',
 }
 _unregistered = sorted(set(_globals) - set(_ALLOWED))
 check("every module-global container is registered with a reason",
@@ -110,6 +113,9 @@ def _always_timeout(*a, **k):
 
 
 BOARD = os.path.join(ROOT, 'kicad_files', 'splitflap_driver.kicad_pcb')
+# The binary's --refill-zones probe is asked once per binary and is not a DRC:
+# answered here, so the counts below are DRC spawns only.
+ko._REFILL_FLAG_CACHE['kicad-cli'] = True
 ko.subprocess.run = _always_timeout
 try:
     shared = set()

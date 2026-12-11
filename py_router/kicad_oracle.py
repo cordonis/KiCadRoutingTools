@@ -6,7 +6,8 @@ stamping), so some gaps KiCad's REAL fill produces are invisible to region
 detection: a fill island the model believes is attached (castor +3.3VA at
 (45,99)), a pad in a clearance-carved pocket the fill never enters (lumenpnp
 U5 GND). Chasing raster fidelity has diminishing returns; KiCad itself is
-the authority. This pass runs `kicad-cli pcb drc --refill-zones`, takes each
+the authority. This pass runs `kicad-cli pcb drc --refill-zones` (on KiCad 9,
+whose kicad-cli has no such flag, a pcbnew refill and then the DRC), takes each
 reported unconnected pair's EXACT endpoints (position + layer), and routes
 precisely those missing links with the plane-join router -- repeating until
 KiCad reports the processed nets complete or a round makes no progress.
@@ -137,6 +138,87 @@ def kicad_cli_version(cli: Optional[str] = None) -> Optional[str]:
         except Exception:                                    # noqa: BLE001
             _CLI_VERSION_CACHE[cli] = None
     return _CLI_VERSION_CACHE[cli]
+
+
+# `kicad-cli pcb drc --refill-zones` is KiCad 10's. KiCad 9's kicad-cli rejects
+# it ("Unknown argument: --refill-zones", exit 1, no report written), and its
+# DRC does NOT refill by itself: it grades the fill stored in the file, which
+# for a routed board is stale, or absent where the writer emitted zone outlines
+# only. On such a kicad-cli the board is refilled through pcbnew's own
+# ZONE_FILLER first (kicad_exact_fill.write_filled_board: the filler and the
+# KiCad python the exact-fill readers already use) and the DRC runs without
+# the flag. Whether a kicad-cli takes the flag is asked of its own
+# `pcb drc --help`, once per binary: a fact about the binary, not run history
+# (the note above on module state), and not read off the version string, so a
+# nightly between two releases is answered by what it accepts.
+_REFILL_FLAG_CACHE: Dict[str, bool] = {}
+
+
+def kicad_cli_refills_zones(cli: str) -> bool:
+    """True when `cli pcb drc` takes `--refill-zones` (KiCad 10), False when it
+    does not (KiCad 9). Cached per binary. A probe that cannot run answers True,
+    so the call stays as it was and a rejection is reported by the caller,
+    never turned into a grade of a stale fill."""
+    if cli not in _REFILL_FLAG_CACHE:
+        try:
+            r = subprocess.run([cli, 'pcb', 'drc', '--help'],
+                               capture_output=True, text=True, timeout=60)
+            _REFILL_FLAG_CACHE[cli] = (
+                '--refill-zones' in (r.stdout or '') + (r.stderr or ''))
+        except Exception:                                    # noqa: BLE001
+            _REFILL_FLAG_CACHE[cli] = True
+    return _REFILL_FLAG_CACHE[cli]
+
+
+def stage_board_copy(board_file: str) -> Tuple[Optional[str], Optional[str]]:
+    """(staged board, temp dir): `board_file` copied into a fresh temp dir with
+    its project siblings (.kicad_pro, .kicad_dru) under the same stem, so a
+    refill and a DRC of the copy read the board's own rules. (None, None) when
+    the copy cannot be made. The caller removes the dir."""
+    tmpdir = None
+    try:
+        tmpdir = tempfile.mkdtemp(prefix='oracle_fill_')
+        stem = os.path.splitext(os.path.basename(board_file))[0]
+        staged = os.path.join(tmpdir, stem + '.kicad_pcb')
+        shutil.copyfile(board_file, staged)
+        for ext in ('.kicad_pro', '.kicad_dru'):
+            sib = os.path.splitext(board_file)[0] + ext
+            if os.path.isfile(sib):
+                shutil.copyfile(sib, os.path.join(tmpdir, stem + ext))
+        return staged, tmpdir
+    except Exception:                                        # noqa: BLE001
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        return None, None
+
+
+def refill_for_drc(staged_board: str, cli: str,
+                   timeout: int = ORACLE_DRC_TIMEOUT
+                   ) -> Tuple[Optional[List[str]], str]:
+    """What makes `cli pcb drc` on `staged_board` grade a FRESH fill:
+    (['--refill-zones'], '') where kicad-cli has the flag; ([], '') after
+    `staged_board` has been refilled IN PLACE through pcbnew where it has not
+    -- so pass a copy you own, with its project siblings beside it (the fill
+    reads their rules); (None, why) when that refill failed."""
+    if kicad_cli_refills_zones(cli):
+        return ['--refill-zones'], ''
+    from kicad_exact_fill import write_filled_board
+    st = write_filled_board(staged_board, staged_board, timeout=timeout)
+    if st.reason != 'ok':
+        return None, ('this kicad-cli has no --refill-zones and the pcbnew '
+                      f'refill failed ({st.reason}'
+                      + (f': {st.detail}' if st.detail else '') + ')')
+    return [], ''
+
+
+def cli_failure_line(r) -> str:
+    """The first non-empty line kicad-cli wrote (stderr first): its own
+    reason, e.g. 'Unknown argument: --refill-zones', not the usage after it."""
+    for text in (r.stderr or '', r.stdout or ''):
+        for line in text.splitlines():
+            if line.strip():
+                return line.strip()[:160]
+    return 'no output'
 
 
 def find_kicad_cli(warn: bool = True) -> Optional[str]:
@@ -305,9 +387,16 @@ _UNCONNECTED_MEMO_CAP = 8
 
 def kicad_unconnected(board_file: str, kicad_cli: str,
                       timeout: int = ORACLE_DRC_TIMEOUT,
-                      timed_out: Optional[set] = None) -> Optional[List[Tuple]]:
+                      timed_out: Optional[set] = None,
+                      failure: Optional[dict] = None) -> Optional[List[Tuple]]:
     """[(net, (x,y,layer|None), (x,y,layer|None)), ...] per kicad-cli DRC
     unconnected item, after a zone refill. None on tool failure.
+
+    The refill is kicad-cli's `--refill-zones` where it has the flag, else
+    pcbnew's on the staged copy (refill_for_drc: KiCad 9). `failure`, like
+    `timed_out`, is CALLER-OWNED: on a None return its 'why' says what failed
+    (the refill, kicad-cli's exit and first line, a timeout), so a caller can
+    name the cause instead of guessing among them.
 
     Runs against a fast-connectivity staged project (#420) so the DRC skips
     the expensive geometric providers and returns in seconds.
@@ -333,10 +422,16 @@ def kicad_unconnected(board_file: str, kicad_cli: str,
     # from oracle_reconnect, so the first draft of the replacement paid that
     # same parse on all three calls -- more of the cost it named, not less.
     # An EMPTY set short-circuits for free.
+    def _fail(why: str):
+        if failure is not None:
+            failure['why'] = why
+        return None
+
     if timed_out and _fill_cost_key(board_file) in timed_out:
         print(f"  KiCad-oracle recheck: kicad-cli DRC already timed out on "
               f"this board earlier in THIS call; not re-paying {timeout}s")
-        return None
+        return _fail(f'kicad-cli DRC timed out on this board earlier '
+                     f'in this call (>{timeout}s)')
     _memo_key = None
     try:
         with open(board_file, 'rb') as _bf:
@@ -349,14 +444,25 @@ def kicad_unconnected(board_file: str, kicad_cli: str,
     with tempfile.NamedTemporaryFile(suffix='.json', delete=False) as f:
         out = f.name
     staged, tmpdir = _fast_connectivity_project(board_file)
+    if tmpdir is None and not kicad_cli_refills_zones(kicad_cli):
+        # the pcbnew refill writes over the board it is given: never the
+        # caller's own file
+        staged, tmpdir = stage_board_copy(board_file)
+        if tmpdir is None:
+            os.unlink(out)
+            return _fail('could not stage a copy of the board to refill')
     t0 = time.monotonic()
     try:
+        refill_args, why = refill_for_drc(staged, kicad_cli, timeout)
+        if refill_args is None:
+            return _fail(why)
         r = subprocess.run(
             [kicad_cli, 'pcb', 'drc', staged, '--format', 'json',
-             '-o', out, '--severity-all', '--refill-zones'],
+             '-o', out, '--severity-all', *refill_args],
             capture_output=True, text=True, timeout=timeout)
         if r.returncode not in (0, 5):  # 5 = violations exist, still wrote json
-            return None
+            return _fail(f'kicad-cli pcb drc exit {r.returncode}: '
+                         f'{cli_failure_line(r)}')
         with open(out) as f:
             data = json.load(f)
     except subprocess.TimeoutExpired:
@@ -366,9 +472,9 @@ def kicad_unconnected(board_file: str, kicad_cli: str,
         print(f"  KiCad-oracle recheck: WARNING kicad-cli DRC timed out after "
               f"{dt:.0f}s (>{timeout}s) on {os.path.basename(board_file)}; "
               f"skipping the oracle for this board")
-        return None
-    except Exception:
-        return None
+        return _fail(f'kicad-cli DRC timed out after {dt:.0f}s (>{timeout}s)')
+    except Exception as e:                                   # noqa: BLE001
+        return _fail(f'{type(e).__name__}: {e}')
     finally:
         try:
             os.unlink(out)

@@ -47,6 +47,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -79,7 +80,8 @@ def bus_summary(bus):
 def grade(board, out_json):
     """BOARD graded board-wide into OUT_JSON (the module's text) -> the grade"""
     from check_connected import run_connectivity_check
-    from kicad_oracle import find_kicad_cli
+    from kicad_oracle import (find_kicad_cli, kicad_cli_refills_zones, stage_board_copy,
+                              refill_for_drc)
     from kicad_parser import parse_kicad_pcb
     d = os.path.dirname(os.path.abspath(out_json))
     g = {'board': board}
@@ -101,25 +103,38 @@ def grade(board, out_json):
     kc = find_kicad_cli(warn=False)
     if kc:
         kj_p = os.path.join(d, 'g_kc.json')
-        subprocess.run([kc, 'pcb', 'drc', '--refill-zones', '--severity-error', '--format', 'json',
-                        '--output', kj_p, board], capture_output=True)
-        try:
-            with open(kj_p) as f:
-                kj = json.load(f)
-            nets = set()
-            for u in kj.get('unconnected_items', []):
-                for it in u['items']:
-                    m = re.search(r'\[([^\]]+)\]', it['description'])
-                    if m:
-                        nets.add(m.group(1))
-                        break
-            v = collections.Counter(x['type'] for x in kj.get('violations', []))
-            g['kc_unconnected_items'] = len(kj.get('unconnected_items', []))
-            g['kc_open_nets'] = sorted(nets)
-            g['kc_copper'] = {k: n for k, n in v.items() if k in COPPER}
-            g['kc_other'] = {k: n for k, n in v.items() if k not in COPPER}
-        except (OSError, ValueError, KeyError) as e:
-            g['kc'] = f'? {e}'
+        # KiCad 9's kicad-cli has no --refill-zones and its DRC does not refill: a staged copy
+        # is refilled through pcbnew instead (OUT itself is never written)
+        kc_board, stage_dir, refill_args = board, None, ['--refill-zones']
+        if not kicad_cli_refills_zones(kc):
+            kc_board, stage_dir = stage_board_copy(board)
+            refill_args, why = (refill_for_drc(kc_board, kc) if stage_dir
+                                else (None, 'could not stage a copy of the board to refill'))
+        if refill_args is None:
+            g['kc'] = f'not run: {why}'
+        else:
+            subprocess.run([kc, 'pcb', 'drc', *refill_args, '--severity-error', '--format', 'json',
+                            '--output', kj_p, kc_board], capture_output=True)
+        if stage_dir:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        if refill_args is not None:
+            try:
+                with open(kj_p) as f:
+                    kj = json.load(f)
+                nets = set()
+                for u in kj.get('unconnected_items', []):
+                    for it in u['items']:
+                        m = re.search(r'\[([^\]]+)\]', it['description'])
+                        if m:
+                            nets.add(m.group(1))
+                            break
+                v = collections.Counter(x['type'] for x in kj.get('violations', []))
+                g['kc_unconnected_items'] = len(kj.get('unconnected_items', []))
+                g['kc_open_nets'] = sorted(nets)
+                g['kc_copper'] = {k: n for k, n in v.items() if k in COPPER}
+                g['kc_other'] = {k: n for k, n in v.items() if k not in COPPER}
+            except (OSError, ValueError, KeyError) as e:
+                g['kc'] = f'? {e}'
     else:
         g['kc'] = 'not run: no kicad-cli found'
     with contextlib.redirect_stdout(io.StringIO()):
