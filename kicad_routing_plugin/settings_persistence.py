@@ -138,6 +138,7 @@ def get_dialog_settings(dialog):
         'mps_reverse_rounds': dialog.mps_reverse_rounds.GetValue(),
         'mps_layer_swap': dialog.mps_layer_swap.GetValue(),
         'keep_input_copper': dialog.keep_input_copper.GetValue(),
+        'rip_only_nets': dialog.rip_only_nets.GetValue(),
         'smoothing': dialog.smoothing.GetValue(),
         'chamfer_corners': dialog.chamfer_corners.GetValue(),
         'smooth_large_nets': dialog.smooth_large_nets.GetValue(),
@@ -548,6 +549,8 @@ def restore_dialog_settings(dialog, settings):
         dialog.mps_layer_swap.SetValue(settings['mps_layer_swap'])
     if 'keep_input_copper' in settings:
         dialog.keep_input_copper.SetValue(settings['keep_input_copper'])
+    if 'rip_only_nets' in settings:
+        dialog.rip_only_nets.SetValue(settings['rip_only_nets'])
     if 'smoothing' in settings:
         dialog.smoothing.SetValue(settings['smoothing'])
     if 'chamfer_corners' in settings:

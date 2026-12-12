@@ -64,6 +64,8 @@ A rip candidate joins the set of nets the call's clearance stamps are priced for
 
 One exception: the end-of-run reconciliation (see [After the Ladder](#after-the-ladder-the-recovery-tail)) auto-grants itself `--rip-existing-nets` authority over the pre-existing blockers that earlier failure hints named (#103, capped at 12; `KICAD_RECONCILE_RIP_ESCALATION=0` disables it, and so does `--max-ripup 0`: a run with rip-up off gets no authority of its own, from this grant, the #572 lap harvest or the finer-grid rung, since a net it names joins the sub-run as a net of the run and its copper may be re-laid). That escalation never takes a protected net, a plane-backed net, a net of more than 30 segments or 6 vias, or a net the caller excluded by pattern (`'!GND'` while planes pour in a later step is excluded *by plan*; read from the run's hands-off set, as the main pass's candidacy reads it, #1757), and the #572 lap-authority harvest applies the same guard; only an explicit operator `--rip-existing-nets` can override the last.
 
+**`route.py --rip-only-nets`** (GUI: "Rip only the selected nets") keeps the whole run's rip-up among the nets of `--nets`: every other net of the board is hands-off, as a net `--nets` negates is (#1621), so the pre-existing candidacy, the plane finalize's blocker rip-up, the final reconciliation's self-granted authority and the sub-runs sharing the board all leave it alone. Use it when routing into a finished layout where no other net may move. Nets named by an explicit `--rip-existing-nets` may still be ripped.
+
 ### When to grant rip authority — and when not to
 
 `--rip-existing-nets` and `--force-reroute` are **permissions to destroy

@@ -97,6 +97,7 @@ schematic sheet, a KiCad group, an IC and its decaps:
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--rip-existing-nets` | off (small nets only) | Net name patterns of **pre-existing** routed nets that may be ripped up and re-routed when they block a net being routed |
+| `--rip-only-nets` | off | Rip up only nets of `--nets`: the pre-existing rip candidacy, the plane finalize's blocker rip-up and the final reconciliation's own rip authority leave every other net alone, as for a net `--nets` negates. An explicit `--rip-existing-nets` still names nets that may be ripped. GUI: "Rip only the selected nets" |
 
 Without the flag the router may still rip **small** pre-existing nets: an
 unprotected, unlocked, non-zone net with at most 30 segments and 6 vias that is

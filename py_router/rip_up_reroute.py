@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 # run's entries would be read as this run's (a stale victim pulled into the
 # escalation and stale-strip scope, a shrunk via size emitted at a cell where
 # a full via now fits). Nested sub-runs share the outer run's ledgers.
-RUN_LEDGERS = ('_preexisting_rips', '_rip_saved', '_refused_saved_134',
+RUN_LEDGERS = ('_preexisting_rips', '_rip_saved', '_refused_saved_134', '_rip_only_scope',
                '_pending_cap_moves', '_rip_override_names', '_hands_off_names',
                '_via_unblock_blame', '_unblock_via_sizes', '_unblock_via_sites',
                '_rip_authority_ids', '_stub_restores', '_pair_launch_via_cells')

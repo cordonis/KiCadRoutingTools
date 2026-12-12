@@ -1696,6 +1696,17 @@ class RoutingDialog(wx.Dialog):
         rip_existing_sizer.Add(self.rip_existing_nets_ctrl, 1, wx.EXPAND)
         options_inner.Add(rip_existing_sizer, 0, wx.EXPAND | wx.ALL, 3)
 
+        # --rip-only-nets: no pass of the run rips a net outside the selected
+        # nets (the CLI flag of the same name; named after the engine param so
+        # a plan step sets it by name).
+        self.rip_only_nets = wx.CheckBox(options_scroll, label="Rip only the selected nets")
+        self.rip_only_nets.SetToolTip(
+            "Rip-up stays among the nets being routed: no other net's copper is ripped and "
+            "re-routed (pre-existing rip candidates, the plane repair's blocker rip-up and "
+            "the final reconciliation's own rip authority all leave it alone). Nets named "
+            "in Rip Pre-Existing Nets may still be ripped.")
+        options_inner.Add(self.rip_only_nets, 0, wx.ALL, 3)
+
         # Force re-route (#515 / PR #533): rip and re-route from scratch every
         # net SELECTED for this run, even if already fully connected. Mirrors
         # the CLI --force-reroute flag; the protection rules live engine-side
@@ -3203,6 +3214,7 @@ class RoutingDialog(wx.Dialog):
         self.via_span_type.SetSelection(0)
         self.via_span_escape.SetSelection(0)
         self.rip_existing_nets_ctrl.SetValue("")
+        self.rip_only_nets.SetValue(False)
         self.force_reroute.SetValue(False)  # match creation default + CLI (store_true)
         self.layer_costs_ctrl.SetValue("")
         # Not a control: the plan step's raw net globs (see
@@ -3712,6 +3724,7 @@ class RoutingDialog(wx.Dialog):
             'mps_reverse_rounds': self.mps_reverse_rounds.GetValue(),
             'mps_layer_swap': self.mps_layer_swap.GetValue(),
             'keep_input_copper': self.keep_input_copper.GetValue(),
+            'rip_only_nets': self.rip_only_nets.GetValue(),
             'defer_audits': self.defer_audits.GetValue(),
             'smoothing': self.smoothing.GetValue(),
             'chamfer_corners': self.chamfer_corners.GetValue(),
@@ -4301,6 +4314,7 @@ class RoutingDialog(wx.Dialog):
                     via_span_type=config.get('via_span_type'),
                     via_span_escape=config.get('via_span_escape'),
                     rip_existing_nets=config.get('rip_existing_nets'),
+                    rip_only_nets=config.get('rip_only_nets', False),
                     force_reroute=config.get('force_reroute', False),
                     # RAW patterns (pre-expansion), like the CLI main: the #521
                     # protection override must see what was TYPED/PLANNED, not

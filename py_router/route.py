@@ -2885,6 +2885,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 # (JSON_SUMMARY `quick`).
                 quick: int = 0,
                 rip_preexisting: Optional[bool] = None,
+                # --rip-only-nets: no net outside --nets is ripped by any pass
+                # of the run (see the stash below). True takes the scope from
+                # net_names; a list of names is the scope itself (what the final
+                # reconciliation hands its sub-run).
+                rip_only_nets=False,
                 add_teardrops: bool = False,
                 collect_stats: bool = False,
                 cancel_check=None,
@@ -3237,6 +3242,25 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     stash_hands_off(pcb_data, negated_net_names(
         net_name_patterns if net_name_patterns is not None else net_names,
         [n.name for n in pcb_data.nets.values()]))
+    # --rip-only-nets: every net this step does not route is hands-off the
+    # same way, so the passes that read the ledger -- the main pass's
+    # pre-existing candidacy, the plane finalize's blocker rip-up, the final
+    # reconciliation's self-granted authority (#103 hints, #572 laps, #1763
+    # finer-grid rung) and the sub-runs sharing this board -- rip only nets of
+    # --nets. The scope is the step's: a sub-run sharing this board keeps the
+    # ledger, and the final reconciliation, which reads the board back from
+    # the file, is handed the scope as a list (it routes fewer nets, which
+    # are still the step's and may still be ripped). An operator's
+    # --rip-existing-nets is still honoured as given.
+    if rip_only_nets and getattr(pcb_data, '_rip_only_scope', None) is None:
+        _ron_scope = (set(net_names or []) if rip_only_nets is True
+                      else set(rip_only_nets))
+        pcb_data._rip_only_scope = _ron_scope
+        _ron_off = stash_hands_off(pcb_data, [
+            n.name for n in pcb_data.nets.values()
+            if n.name and n.name not in _ron_scope])
+        print(f"Rip-up limited to --nets (--rip-only-nets): "
+              f"{len(_ron_off)} other net(s) hands-off")
     if final_reconcile:
         # #1763: which nets the INVOCATION was handed copper on, for the
         # failure hints of the sub-runs that re-read the outer pass's board.
@@ -9279,6 +9303,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         _vp_ran = True
         try:
             _rk = dict(_reconcile_kwargs)
+            if getattr(pcb_data, '_rip_only_scope', None) is not None:
+                # --rip-only-nets: the sub-run reads the board back from the
+                # file, so its ledgers start empty; it gets the step's scope,
+                # not its own (narrower) net list
+                _rk['rip_only_nets'] = sorted(pcb_data._rip_only_scope)
             # force_reroute must NOT forward: the strip already happened in
             # THIS run; a forwarded flag would re-strip the retried nets'
             # partial copper (and thrash on a second failure).
@@ -11773,6 +11802,14 @@ For differential pair routing, use route_diff.py:
                              "reach them (the route step, the plane finalize and its cleanup). Off "
                              "by default: such a net is skipped and its corners are counted as "
                              "'net over size cap'. Does nothing with --no-smoothing.")
+    parser.add_argument("--rip-only-nets", action="store_true",
+                        help="Rip up only nets of --nets: no pass of the run rips a net "
+                             "outside them (the pre-existing rip candidacy, the plane "
+                             "finalize's blocker rip-up and the final reconciliation's own "
+                             "rip authority all leave them alone, as for a net --nets "
+                             "negates). Rip-up among the --nets nets stays as --max-ripup "
+                             "says; an explicit --rip-existing-nets still names nets that "
+                             "may be ripped.")
     parser.add_argument("--keep-input-copper", action="store_true",
                         help="Treat the input file's own copper as read-only: the post-route "
                              "cleanup passes (dead-end sweep, orphan islands, cycle/redundancy "
@@ -12476,6 +12513,7 @@ For differential pair routing, use route_diff.py:
                 clearance=args.clearance,
                 net_clearances=_net_clearances_map,
                 keep_input_copper=args.keep_input_copper,
+                rip_only_nets=args.rip_only_nets,
                 smoothing=args.smoothing,
                 chamfer_corners=args.chamfer_corners,
                 smooth_large_nets=args.smooth_large_nets,
