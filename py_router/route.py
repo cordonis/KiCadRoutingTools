@@ -4813,7 +4813,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # supply pad's via had taken up -- took up a third net's escape and left
     # it a stub: the tap stood, counted as one net routed again, and the
     # third net shipped open.
-    if (rip_preexisting
+    # --max-ripup 0 rips nothing, so it registers no candidate either: a
+    # candidate joins the run's nets (routed_results), and a pass that
+    # reshapes the run's copper could then reshape a net outside --nets.
+    if (max_rip_up_count or 0) > 0 and (
+            rip_preexisting
             if rip_preexisting is not None
             else final_reconcile and os.environ.get('KICAD_RIP_PREEXISTING', '1') != '0'):
         from net_queries import split_net_patterns, net_pattern_matches, board_net_names
@@ -9333,6 +9337,17 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # KICAD_RECONCILE_RIP_ESCALATION=0 disables the self-grant.
             _esc_on = os.environ.get('KICAD_RECONCILE_RIP_ESCALATION',
                                      '1') != '0'
+            # A caller that switched rip-up off (--max-ripup 0) gets no
+            # self-granted authority either: the #103 hints, the #572 lap
+            # harvest and the #1763 finer-grid rung all read _esc_on, and
+            # the nets they named joined the sub-run as nets of the run,
+            # whose passes re-laid their copper (a dangling stub of a net
+            # outside --nets came back on another layer; another net gained
+            # a short segment at a pad). An operator's explicit
+            # --rip-existing-nets is still honoured as given.
+            _esc_why = "KICAD_RECONCILE_RIP_ESCALATION=0"
+            if _esc_on and (max_rip_up_count or 0) <= 0:
+                _esc_on, _esc_why = False, "--max-ripup 0"
             _hinted = []
             for _nid in _rec_ids:
                 for _ev in (state.net_history.get(_nid) or []):
@@ -9469,7 +9484,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
 
             if not _esc_on and _hinted:
                 print(f"  Reconciliation rip-escalation DISABLED "
-                      f"(KICAD_RECONCILE_RIP_ESCALATION=0): dropping "
+                      f"({_esc_why}): dropping "
                       f"{len(_hinted)} hinted blocker(s)")
                 _hinted = []
             if _hinted and '*' not in (rip_existing_nets or []):
