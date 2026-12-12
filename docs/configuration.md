@@ -774,7 +774,10 @@ pad around the hole plus the copper clearance:
 - the post-route passes that move copper (smoothing, the graze prune and re-bend,
   the micro-shift, the via nudge) measure a track or a via against another net's
   via with the rule folded in (`single_ended_routing._hole_via_excess`), so they
-  cannot move copper back inside the distance the router held.
+  cannot move copper back inside the distance the router held; the smoothing (and
+  its corner chamfer) also asks `check_drc.hole_rule_refusal` for a new connector
+  within the rules' reach of any hole, a pad's plated or unplated hole included,
+  which the via term alone does not see.
 
 Completion first, disclosed: a net that every rung holding the rule leaves open
 gets one more terminal-escalation rung, at the most permissive size the ladder

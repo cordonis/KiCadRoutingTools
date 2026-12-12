@@ -6256,6 +6256,47 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
     npth_clr = max(clearance, NPTH_TO_TRACK_CLEARANCE,
                    resolve_hole_clearance(pcb_data, config))
 
+    # #1853: the board's `.kicad_dru` hole_clearance rules. The router held
+    # this run's copper off every hole at them (`config.hole_rules`), and the
+    # term above is only the flat NPTH floor, so a shortcut used to cut back
+    # through the keep-out the router had detoured round (a 1.65 mm rule on a
+    # mounting hole, the collapsed track 1.05 mm from its wall). A connector
+    # within the rules' reach of a hole is asked of the same gate the via
+    # generators ask (`check_drc.hole_rule_refusal`, the grader's own walk).
+    _hole_dr = (getattr(config, 'rules', None)
+                if getattr(config, 'hole_rules', None) is not None else None)
+    _hole_reach = 0.0
+    _hole_xy = None
+    if _hole_dr is not None:
+        import numpy as _np
+        from check_drc import _hole_rule_reach, hole_rule_refusal
+        from kicad_parser import pad_drill_circles
+        _hole_reach = _hole_rule_reach(_hole_dr)
+        _hl = [(v.x, v.y, v.drill / 2.0) for v in pcb_data.vias if (v.drill or 0) > 0]
+        for _fp in pcb_data.footprints.values():
+            for _p in _fp.pads:
+                if (getattr(_p, 'drill', 0) or 0) > 0:
+                    _hl += [(hx, hy, hd / 2.0) for hx, hy, hd in pad_drill_circles(_p)]
+        if _hole_reach > 0.0 and _hl:
+            _hole_xy = _np.array(_hl, dtype=float)
+
+    def hole_rules_clear(x1, y1, x2, y2, layer, net_id, w):
+        if _hole_xy is None:
+            return True
+        # the holes whose wall the rules' widest value can reach from this track
+        dx, dy = x2 - x1, y2 - y1
+        L2 = dx * dx + dy * dy
+        hx, hy, hr = _hole_xy[:, 0], _hole_xy[:, 1], _hole_xy[:, 2]
+        tt = (_np.clip(((hx - x1) * dx + (hy - y1) * dy) / L2, 0.0, 1.0)
+              if L2 > 0 else _np.zeros_like(hx))
+        d = _np.hypot(hx - (x1 + tt * dx), hy - (y1 + tt * dy)) - hr - w / 2.0
+        if not (d < _hole_reach + 1e-6).any():
+            return True
+        return not hole_rule_refusal(
+            pcb_data, _hole_dr,
+            segments=[Segment(start_x=x1, start_y=y1, end_x=x2, end_y=y2,
+                              width=w, layer=layer, net_id=net_id)])
+
     def eff_clr(nid):
         if not net_clearances:
             return clearance
@@ -6476,7 +6517,8 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                                               track_clearances=_trk_clr, config=config, need=need) < need:  # dru track rules
             return False
         ok = (edge_clears(x1, y1, x2, y2, w) and keepout_clears(x1, y1, x2, y2, layer, w, net_id)
-              and (_barrier_clear is None or _barrier_clear(x1, y1, x2, y2, layer, w)))
+              and (_barrier_clear is None or _barrier_clear(x1, y1, x2, y2, layer, w))
+              and hole_rules_clear(x1, y1, x2, y2, layer, net_id, w))
         if _665trace and ok:
             # #665 forensics: re-check the pad distance with a FRESH pad
             # array (cache detached); a disagreement = a stale/poisoned
